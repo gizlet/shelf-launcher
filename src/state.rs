@@ -5,7 +5,9 @@
 
 use crate::audio::{AudioEngine, Cue};
 use crate::config::{LauncherConfig, format_half_hour};
-use crate::design::{Appearance, HomeGridRule, HomeLayout, Palette, ShelfView, damp};
+use crate::design::{
+    Appearance, HomeGridRule, HomeLayout, Palette, ShelfView, damp, shelf_grid_cols,
+};
 use crate::host::{AppItem, DeviceStatus, HostClient, HostError, ProfileInfo, must_exit};
 use crate::i18n::{
     self, Lang, accent_name, appearance_name, corners_name, dark_tone_name, highlight_name,
@@ -61,6 +63,7 @@ impl MenuTab {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Modal {
     None,
+    SetupGuide { connect_error: Option<String> },
     Welcome,
     AppDetails { app_id: String, row: usize },
     Menu { tab: MenuTab, row: usize },
@@ -191,6 +194,8 @@ pub struct AppState {
     pub permission_warning: Option<String>,
     pub screen: Screen,
     pub modal: Modal,
+    pub setup_mode: bool,
+    pub glyphs_dirty: bool,
     pub shelf_idx: usize,
     pub item_idx: usize,
     pub should_exit: bool,
@@ -210,6 +215,7 @@ impl AppState {
         host: &mut HostClient,
         config_path: PathBuf,
         suppress_welcome: bool,
+        setup_connect_error: Option<Option<String>>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let profile = host.profile();
         let profile_dark = Some(profile.theme.eq_ignore_ascii_case("dark"));
@@ -238,7 +244,14 @@ impl AppState {
                     .to_string(),
                 ),
             ),
-            Err(e) => return Err(Box::new(e)),
+            Err(e) => (
+                Vec::new(),
+                Some(if lang.is_zh() {
+                    format!("暂时无法读取应用列表：{}", e.message)
+                } else {
+                    format!("Could not read installed apps: {}", e.message)
+                }),
+            ),
         };
 
         let mut status = DeviceStatus::default();
@@ -270,10 +283,12 @@ impl AppState {
             shelf_idx = si;
         }
 
-        let modal = if !config.welcome_seen {
-            Modal::Welcome
+        let (setup_mode, modal) = if let Some(connect_error) = setup_connect_error {
+            (true, Modal::SetupGuide { connect_error })
+        } else if !config.welcome_seen {
+            (false, Modal::Welcome)
         } else {
-            Modal::None
+            (false, Modal::None)
         };
 
         Ok(Self {
@@ -286,6 +301,8 @@ impl AppState {
             permission_warning,
             screen,
             modal,
+            setup_mode,
+            glyphs_dirty: true,
             shelf_idx,
             item_idx,
             should_exit: false,
@@ -347,6 +364,7 @@ impl AppState {
             is_warning,
             remaining: 3.0,
         });
+        self.glyphs_dirty = true;
     }
 
     pub fn show_song_toast(&mut self, text: impl Into<String>) {
@@ -355,9 +373,11 @@ impl AppState {
             is_warning: false,
             remaining: 3.5,
         });
+        self.glyphs_dirty = true;
     }
 
     pub fn rebuild_shelves_preserving_focus(&mut self) {
+        self.glyphs_dirty = true;
         let prev_shelf_key = self.current_shelf().map(|s| s.key.clone());
         let prev_app_id = self.current_app().map(|a| a.id.clone());
         let zh = self.lang().is_zh();
@@ -419,6 +439,7 @@ impl AppState {
                 "status.changed" => self.status.apply_status_json(&data),
                 "now_playing.changed" => {
                     self.status.now_playing = crate::host::NowPlaying::from_json(&data);
+                    self.glyphs_dirty = true;
                 }
                 "downloads.changed" => {
                     if let Some(jobs) = data["jobs"].as_array() {
@@ -486,6 +507,17 @@ impl AppState {
         let select_btn = p(Button::Select);
 
         match self.modal.clone() {
+            Modal::SetupGuide { .. } => {
+                if confirm || start_btn {
+                    self.modal = Modal::None;
+                    self.glyphs_dirty = true;
+                    audio.play(Cue::Accept, false);
+                } else if back || select_btn {
+                    audio.play(Cue::Back, false);
+                    self.should_exit = true;
+                }
+                return;
+            }
             Modal::Welcome => {
                 if confirm || back || start_btn || select_btn {
                     self.config.welcome_seen = true;
@@ -786,6 +818,17 @@ impl AppState {
                         self.reset_focus_timers();
                         audio.play(Cue::Accept, false);
                     }
+                } else if back && (self.setup_mode || host.is_preview()) {
+                    if self.setup_mode {
+                        self.modal = Modal::SetupGuide {
+                            connect_error: None,
+                        };
+                        self.glyphs_dirty = true;
+                        audio.play(Cue::Back, false);
+                    } else {
+                        audio.play(Cue::Back, false);
+                        self.should_exit = true;
+                    }
                 } else if y_btn {
                     // Quick jump to Store on Y from Home if permitted.
                     if host.can("system.open") && !host.kids_mode() && !host.is_preview() {
@@ -839,7 +882,7 @@ impl AppState {
                         }
                     }
                     ShelfView::Grid => {
-                        let cols = 4usize;
+                        let cols = shelf_grid_cols(canvas_w);
                         if left {
                             if self.item_idx > 0 {
                                 self.item_idx -= 1;
@@ -1306,7 +1349,7 @@ impl AppState {
                     label: pick(lang, "Gizlet System Home", "返回系统内置主屏").into(),
                     value: "›".into(),
                     action: MenuAction::OpenSystemHome,
-                    enabled: can_sys,
+                    enabled: can_sys || host.is_demo() || host.is_preview(),
                     destructive: true,
                 });
                 rows
@@ -1597,7 +1640,12 @@ impl AppState {
             MenuAction::OpenSystemHome => {
                 if confirm {
                     self.modal = Modal::None;
-                    self.open_system_target("home", host, audio);
+                    if host.is_demo() || host.is_preview() {
+                        audio.play(Cue::Back, false);
+                        self.should_exit = true;
+                    } else {
+                        self.open_system_target("home", host, audio);
+                    }
                 }
             }
             MenuAction::ShowWelcome => {
@@ -1710,11 +1758,11 @@ mod tests {
 
     #[test]
     fn welcome_layout_shelf_and_favorite_flows() {
-        let mut host = HostClient::Demo(DemoHost::new());
+        let mut host = HostClient::Demo(DemoHost::default());
         let cfg_path =
             std::env::temp_dir().join(format!("shelf-state-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&cfg_path);
-        let mut state = AppState::new(&mut host, cfg_path.clone(), false).unwrap();
+        let mut state = AppState::new(&mut host, cfg_path.clone(), false, None).unwrap();
         let mut audio = AudioEngine::new(PathBuf::from("assets"), false, OtherAudio::default());
         let empty = [false; 16];
 
@@ -1806,13 +1854,13 @@ mod tests {
 
     #[test]
     fn kids_mode_restricts_system_menu_targets() {
-        let mut demo = DemoHost::new();
+        let mut demo = DemoHost::default();
         demo.hello["kids_mode"] = serde_json::json!(true);
         let mut host = HostClient::Demo(demo);
         let cfg_path =
             std::env::temp_dir().join(format!("shelf-kids-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&cfg_path);
-        let state = AppState::new(&mut host, cfg_path.clone(), true).unwrap();
+        let state = AppState::new(&mut host, cfg_path.clone(), true, None).unwrap();
         let audio = AudioEngine::new(PathBuf::from("assets"), false, OtherAudio::default());
 
         let sys_rows = state.menu_rows(MenuTab::System, &host, &audio);
@@ -1831,6 +1879,54 @@ mod tests {
                 .iter()
                 .any(|r| r.action == MenuAction::OpenSystemHome)
         );
+
+        let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn setup_guide_allows_demo_exploration_and_clean_exit() {
+        let mut host = HostClient::Demo(DemoHost::default());
+        let cfg_path =
+            std::env::temp_dir().join(format!("shelf-setup-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&cfg_path);
+        let mut state = AppState::new(&mut host, cfg_path.clone(), false, Some(None)).unwrap();
+        let mut audio = AudioEngine::new(PathBuf::from("assets"), false, OtherAudio::default());
+        let empty = [false; 16];
+
+        assert!(state.setup_mode);
+        assert!(matches!(state.modal, Modal::SetupGuide { .. }));
+
+        // Pressing A enters interactive Demo Mode cleanly.
+        state.handle_input(
+            &press(Button::A),
+            &empty,
+            0.016,
+            1024.0,
+            &mut host,
+            &mut audio,
+        );
+        assert_eq!(state.modal, Modal::None);
+        assert!(!state.should_exit);
+
+        // Pressing B on Home reopens Setup Guide, and B again exits cleanly (exit code 0).
+        state.handle_input(
+            &press(Button::B),
+            &empty,
+            0.016,
+            1024.0,
+            &mut host,
+            &mut audio,
+        );
+        assert!(matches!(state.modal, Modal::SetupGuide { .. }));
+        state.handle_input(
+            &press(Button::B),
+            &empty,
+            0.016,
+            1024.0,
+            &mut host,
+            &mut audio,
+        );
+        assert!(state.should_exit);
 
         let _ = std::fs::remove_file(&cfg_path);
     }

@@ -6,27 +6,37 @@
 //!
 //! Modes:
 //! - Default: connects to `GIZLET_HOST_SOCK` on Gizlet OS (or `gizlet host mock` on desktop).
+//!   If opened directly without host permissions/socket, opens cleanly to the interactive Setup Guide.
 //! - `--demo`: runs with a realistic built-in demo library on desktop.
 //! - `--list`: prints host greeting, shelves, and installed apps without opening a window.
-//! - `--capture <DIR>`: renders 7 authentic 1024×768 Store screenshots to `<DIR>` and exits.
+//! - `--capture <DIR>`: renders 7 authentic 1024×768 Store screenshots to `<DIR>` and reports
+//!   each scene's exact 2D vertex & scissor budget.
+//! - `--width W --height H --lang LANG`: override desktop window size or language for testing.
 //!
 //! SPDX-License-Identifier: GPL-3.0-only
 
 use gizlet_device_input::{Button, Input};
 use raylib_sys as rl;
-use serde_json::json;
 use shelf_launcher::audio::{AudioEngine, OtherAudio};
 use shelf_launcher::config::LauncherConfig;
 use shelf_launcher::design::{Appearance, HomeLayout, ShelfView};
 use shelf_launcher::fonts::FontBank;
-use shelf_launcher::host::HostClient;
+use shelf_launcher::host::{HostClient, StartupHost};
+use shelf_launcher::shapes::{FrameStats, ShapeAtlas};
 use shelf_launcher::sprites::SpriteBank;
-use shelf_launcher::state::{AppState, Modal, Screen};
+use shelf_launcher::state::{AppState, MenuTab, Modal, Screen};
 use shelf_launcher::ui::{RenderContext, render_frame};
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 fn resolve_assets_dir() -> PathBuf {
+    if let Some(app_dir) = std::env::var_os("GIZLET_APP_DIR").filter(|p| !p.is_empty()) {
+        let packaged = PathBuf::from(app_dir).join("assets");
+        if packaged.is_dir() {
+            return packaged;
+        }
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
     {
@@ -45,26 +55,64 @@ fn resolve_assets_dir() -> PathBuf {
     PathBuf::from("assets")
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let force_demo = args.iter().any(|a| a == "--demo");
-    let list_only = args.iter().any(|a| a == "--list");
-    let capture_dir = args
-        .iter()
-        .position(|a| a == "--capture")
-        .and_then(|i| args.get(i + 1))
-        .map(PathBuf::from);
+struct CliArgs {
+    force_demo: bool,
+    list_only: bool,
+    capture_dir: Option<PathBuf>,
+    capture_setup: bool,
+    width: Option<i32>,
+    height: Option<i32>,
+    lang: Option<String>,
+}
 
-    let mut host = HostClient::connect_or_demo(force_demo || capture_dir.is_some())?;
-    let config_path = if capture_dir.is_some() {
-        std::env::temp_dir().join(format!("shelf-capture-cfg-{}.json", std::process::id()))
-    } else {
-        LauncherConfig::default_path()
+fn parse_args() -> CliArgs {
+    let mut out = CliArgs {
+        force_demo: false,
+        list_only: false,
+        capture_dir: None,
+        capture_setup: false,
+        width: None,
+        height: None,
+        lang: None,
     };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--demo" => out.force_demo = true,
+            "--list" => out.list_only = true,
+            "--capture-setup" => out.capture_setup = true,
+            "--capture" => {
+                if let Some(v) = it.next() {
+                    out.capture_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--width" => {
+                if let Some(v) = it.next().and_then(|s| s.parse().ok()) {
+                    out.width = Some(v);
+                }
+            }
+            "--height" => {
+                if let Some(v) = it.next().and_then(|s| s.parse().ok()) {
+                    out.height = Some(v);
+                }
+            }
+            "--lang" => {
+                if let Some(v) = it.next() {
+                    out.lang = Some(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
 
-    let mut state = AppState::new(&mut host, config_path.clone(), capture_dir.is_some())?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = parse_args();
 
-    if list_only {
+    if args.list_only {
+        let mut host = HostClient::connect_or_demo(args.force_demo)?;
+        let state = AppState::new(&mut host, LauncherConfig::default_path(), true, None)?;
         println!(
             "mode={} kids={} profile={} lang={}",
             host.mode(),
@@ -86,35 +134,84 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let assets_root = resolve_assets_dir();
-    let (init_w, init_h) = if capture_dir.is_some() {
-        (1024, 768)
+    let is_capture = args.capture_dir.is_some();
+    let (mut host, setup_connect_error) =
+        match HostClient::connect_or_setup(args.force_demo || is_capture, args.lang.as_deref()) {
+            StartupHost::Live(client) => (client, None),
+            StartupHost::Demo(client) => (client, None),
+            StartupHost::NeedsSetup {
+                client,
+                connect_error,
+            } => (client, Some(connect_error)),
+        };
+
+    let config_path = if is_capture {
+        std::env::temp_dir().join(format!("shelf-capture-cfg-{}.json", std::process::id()))
     } else {
-        (640, 480)
+        LauncherConfig::default_path()
+    };
+
+    let mut state = AppState::new(
+        &mut host,
+        config_path.clone(),
+        is_capture,
+        setup_connect_error,
+    )?;
+    let assets_root = resolve_assets_dir();
+
+    const KMS: bool = cfg!(all(target_os = "linux", feature = "gizlet-os"));
+    let hidden = is_capture || std::env::var_os("GIZLET_HIDDEN").is_some_and(|v| v == "1");
+    let (init_w, init_h) = if KMS {
+        (0, 0)
+    } else if is_capture {
+        (args.width.unwrap_or(1024), args.height.unwrap_or(768))
+    } else {
+        (args.width.unwrap_or(960), args.height.unwrap_or(720))
     };
 
     unsafe {
-        if capture_dir.is_some() {
-            rl::SetConfigFlags(
-                rl::ConfigFlags::FLAG_WINDOW_HIDDEN as u32
-                    | rl::ConfigFlags::FLAG_MSAA_4X_HINT as u32,
-            );
-        } else {
-            rl::SetConfigFlags(
-                rl::ConfigFlags::FLAG_WINDOW_RESIZABLE as u32
-                    | rl::ConfigFlags::FLAG_VSYNC_HINT as u32,
-            );
+        let mut flags = rl::ConfigFlags::FLAG_VSYNC_HINT as u32;
+        if !KMS {
+            if hidden {
+                flags |= rl::ConfigFlags::FLAG_WINDOW_HIDDEN as u32;
+                #[cfg(all(target_os = "macos", not(feature = "gizlet-os")))]
+                {
+                    unsafe extern "C" {
+                        fn glfwInitHint(hint: std::ffi::c_int, value: std::ffi::c_int);
+                    }
+                    // GLFW_COCOA_MENUBAR off: headless captures never show a Dock icon or steal focus.
+                    glfwInitHint(0x0005_1002, 0);
+                }
+            } else {
+                flags |= rl::ConfigFlags::FLAG_WINDOW_RESIZABLE as u32
+                    | rl::ConfigFlags::FLAG_WINDOW_HIGHDPI as u32;
+            }
         }
+        rl::SetTraceLogLevel(if KMS {
+            rl::TraceLogLevel::LOG_INFO as i32
+        } else {
+            rl::TraceLogLevel::LOG_ERROR as i32
+        });
+        rl::SetConfigFlags(flags);
         rl::InitWindow(init_w, init_h, c"Shelf Launcher".as_ptr());
-        if !rl::IsWindowReady() {
+        if !rl::IsWindowReady() || rl::rlGetShaderIdDefault() == 0 {
             return Err("could not open display window".into());
+        }
+        if KMS {
+            rl::SetTraceLogLevel(rl::TraceLogLevel::LOG_ERROR as i32);
+        } else if !hidden {
+            rl::SetWindowMinSize(480, 360);
         }
         rl::SetExitKey(0);
         rl::SetTargetFPS(60);
     }
 
-    let other_audio = OtherAudio::start();
-    let mut audio = AudioEngine::new(assets_root.clone(), capture_dir.is_none(), other_audio);
+    let other_audio = if is_capture {
+        OtherAudio::default()
+    } else {
+        OtherAudio::start()
+    };
+    let mut audio = AudioEngine::new(assets_root.clone(), !is_capture, other_audio);
     if state.profile.ui_sounds {
         audio.set_voice(state.config.sound_voice);
     }
@@ -129,29 +226,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut fonts = FontBank::new(&assets_root);
     let mut sprites = SpriteBank::new(&assets_root);
+    let mut shapes = ShapeAtlas::new();
 
-    if let Some(out_dir) = capture_dir {
-        run_capture(
+    if let Some(out_dir) = args.capture_dir {
+        let res = run_capture(
             &out_dir,
+            args.capture_setup,
             &mut state,
             &host,
             &audio,
             &mut fonts,
             &mut sprites,
-        )?;
+            &mut shapes,
+        );
         let _ = std::fs::remove_file(&config_path);
+        shapes.unload();
         sprites.unload();
         fonts.unload();
-        audio.shutdown();
         unsafe { rl::CloseWindow() };
-        return Ok(());
+        audio.shutdown();
+        return res;
     }
+
+    let profile_enabled = std::env::var_os("SHELF_PROFILE").is_some_and(|v| v == "1");
+    let mut prof_frames = 0u32;
+    let mut prof_sum_ms = 0.0f64;
+    let mut prof_worst_ms = 0.0f64;
+    let mut prof_peak_verts = 0u32;
 
     let mut input = Input::default();
     let mut prev_stick_dir = [false; 4];
     let mut last_time = unsafe { rl::GetTime() };
 
     while !state.should_exit && !unsafe { rl::WindowShouldClose() } {
+        let frame_start = Instant::now();
         let now = unsafe { rl::GetTime() };
         let dt = ((now - last_time) as f32).clamp(0.001, 0.05);
         last_time = now;
@@ -191,27 +299,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             audio: &audio,
             fonts: &mut fonts,
             sprites: &mut sprites,
+            shapes: &mut shapes,
             dt,
             capture_mode: false,
         };
-        render_frame(&mut rctx);
+        let stats = render_frame(&mut rctx);
+
+        if profile_enabled {
+            let ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+            prof_frames += 1;
+            prof_sum_ms += ms;
+            prof_worst_ms = prof_worst_ms.max(ms);
+            prof_peak_verts = prof_peak_verts.max(stats.total_vertices());
+            if prof_frames >= 60 {
+                eprintln!(
+                    "[profile] {}x{} avg={:.2}ms worst={:.2}ms peak_verts={} (shape_q={} text_q={} sprite_q={} scissors={})",
+                    screen_w,
+                    screen_h,
+                    prof_sum_ms / prof_frames as f64,
+                    prof_worst_ms,
+                    prof_peak_verts,
+                    stats.shape_quads,
+                    stats.text_quads,
+                    stats.sprite_quads,
+                    stats.scissor_calls,
+                );
+                prof_frames = 0;
+                prof_sum_ms = 0.0;
+                prof_worst_ms = 0.0;
+                prof_peak_verts = 0;
+            }
+        }
     }
 
     state.save_config();
+    shapes.unload();
     sprites.unload();
     fonts.unload();
-    audio.shutdown();
     unsafe { rl::CloseWindow() };
+    audio.shutdown();
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_capture(
     out_dir: &Path,
+    include_extra_checks: bool,
     state: &mut AppState,
     host: &HostClient,
     audio: &AudioEngine,
     fonts: &mut FontBank,
     sprites: &mut SpriteBank,
+    shapes: &mut ShapeAtlas,
 ) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(out_dir)?;
 
@@ -227,8 +366,11 @@ fn run_capture(
     let snap = |name: &str,
                 state: &mut AppState,
                 fonts: &mut FontBank,
-                sprites: &mut SpriteBank|
-     -> Result<(), Box<dyn std::error::Error>> {
+                sprites: &mut SpriteBank,
+                shapes: &mut ShapeAtlas|
+     -> Result<FrameStats, Box<dyn std::error::Error>> {
+        state.glyphs_dirty = true;
+        let mut last_stats = FrameStats::default();
         // Warm up 4 frames so smooth damp/sprites settle cleanly.
         for _ in 0..4 {
             let mut rctx = RenderContext {
@@ -237,21 +379,37 @@ fn run_capture(
                 audio,
                 fonts,
                 sprites,
+                shapes,
                 dt: 0.05,
                 capture_mode: true,
             };
-            render_frame(&mut rctx);
+            last_stats = render_frame(&mut rctx);
         }
         let path = out_dir.join(name);
         let cpath = CString::new(path.to_string_lossy().as_bytes())?;
-        unsafe { rl::TakeScreenshot(cpath.as_ptr()) };
-        if !path.is_file() {
-            return Err(format!("failed to write screenshot {}", path.display()).into());
+        unsafe {
+            let img = rl::LoadImageFromScreen();
+            let ok = rl::ExportImage(img, cpath.as_ptr());
+            rl::UnloadImage(img);
+            if !ok || !path.is_file() {
+                return Err(format!("failed to write screenshot {}", path.display()).into());
+            }
         }
-        Ok(())
+        println!(
+            "  {:<28} verts={:<5} (shape_q={:<3} text_q={:<3} sprite_q={:<2} scissors={})",
+            name,
+            last_stats.total_vertices(),
+            last_stats.shape_quads,
+            last_stats.text_quads,
+            last_stats.sprite_quads,
+            last_stats.scissor_calls,
+        );
+        Ok(last_stats)
     };
 
-    // 1. Light Home Spotlight (focused on GBA or Native)
+    let mut worst_verts = 0u32;
+
+    // 1. Light Home Spotlight (focused on GBA)
     state.config.appearance = Appearance::Light;
     state.config.home_layout = HomeLayout::Spotlight;
     state.screen = Screen::Home;
@@ -260,7 +418,8 @@ fn run_capture(
         state.shelf_idx = i;
         state.anim_shelf_pos = i as f32;
     }
-    snap("01-spotlight-light.png", state, fonts, sprites)?;
+    worst_verts = worst_verts
+        .max(snap("01-spotlight-light.png", state, fonts, sprites, shapes)?.total_vertices());
 
     // 2. Dark Home Spotlight (focused on Native Games)
     state.config.appearance = Appearance::Dark;
@@ -268,7 +427,8 @@ fn run_capture(
         state.shelf_idx = i;
         state.anim_shelf_pos = i as f32;
     }
-    snap("02-spotlight-dark.png", state, fonts, sprites)?;
+    worst_verts = worst_verts
+        .max(snap("02-spotlight-dark.png", state, fonts, sprites, shapes)?.total_vertices());
 
     // 3. Adaptive Home Grid (Light Warm)
     state.config.appearance = Appearance::Light;
@@ -276,7 +436,8 @@ fn run_capture(
     if let Some(i) = state.shelves.iter().position(|s| s.key == "snes") {
         state.shelf_idx = i;
     }
-    snap("03-home-grid.png", state, fonts, sprites)?;
+    worst_verts =
+        worst_verts.max(snap("03-home-grid.png", state, fonts, sprites, shapes)?.total_vertices());
 
     // 4. Shelf Covers Carousel (Native Games, Light)
     state.screen = Screen::Shelf;
@@ -287,7 +448,8 @@ fn run_capture(
     state.item_idx = 1;
     state.anim_item_pos = 1.0;
     state.sheen_t = 1.0;
-    snap("04-shelf-covers.png", state, fonts, sprites)?;
+    worst_verts = worst_verts
+        .max(snap("04-shelf-covers.png", state, fonts, sprites, shapes)?.total_vertices());
 
     // 5. Shelf Split List View (Dark)
     state.config.appearance = Appearance::Dark;
@@ -297,20 +459,50 @@ fn run_capture(
     }
     state.item_idx = 0;
     state.sheen_t = 1.0;
-    snap("05-shelf-list.png", state, fonts, sprites)?;
+    worst_verts =
+        worst_verts.max(snap("05-shelf-list.png", state, fonts, sprites, shapes)?.total_vertices());
 
     // 6. Theme Editor with Live Dual Light/Dark Previews
     state.config.appearance = Appearance::Light;
     state.screen = Screen::Home;
     state.config.home_layout = HomeLayout::Spotlight;
     state.modal = Modal::ThemeEditor { row: 1 };
-    snap("06-theme-preview.png", state, fonts, sprites)?;
+    worst_verts = worst_verts
+        .max(snap("06-theme-preview.png", state, fonts, sprites, shapes)?.total_vertices());
 
     // 7. Welcome / ZyperOS Upstream Attribution Card
     state.modal = Modal::Welcome;
-    snap("07-about-zyperos.png", state, fonts, sprites)?;
+    worst_verts = worst_verts
+        .max(snap("07-about-zyperos.png", state, fonts, sprites, shapes)?.total_vertices());
 
-    let _ = json!({ "captured": 7 });
-    println!("Captured 7 screenshots into {}", out_dir.display());
+    if include_extra_checks {
+        // Extra verification shots (Shelf Grid, Menu, Setup Guide) for multi-resolution audit.
+        state.modal = Modal::SetupGuide {
+            connect_error: None,
+        };
+        worst_verts = worst_verts
+            .max(snap("extra-setup-guide.png", state, fonts, sprites, shapes)?.total_vertices());
+        state.modal = Modal::Menu {
+            tab: MenuTab::Display,
+            row: 0,
+        };
+        worst_verts = worst_verts
+            .max(snap("extra-menu.png", state, fonts, sprites, shapes)?.total_vertices());
+        state.modal = Modal::None;
+        state.screen = Screen::Shelf;
+        if let Some(i) = state.shelves.iter().position(|s| s.key == "native") {
+            state.shelf_idx = i;
+            state.config.set_shelf_view("native", ShelfView::Grid);
+        }
+        state.item_idx = 0;
+        worst_verts = worst_verts
+            .max(snap("extra-shelf-grid.png", state, fonts, sprites, shapes)?.total_vertices());
+    }
+
+    println!(
+        "Captured screenshots into {} (peak 2D vertex count = {} / 3500 RK3326 60 FPS redline)",
+        out_dir.display(),
+        worst_verts
+    );
     Ok(())
 }

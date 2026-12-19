@@ -35,6 +35,11 @@ impl Lang {
     }
 }
 
+/// Complete set of Simplified Chinese & fullwidth punctuation characters used across the UI,
+/// pre-seeded once at startup so no screen, modal, or toast ever renders `?` or triggers a
+/// mid-session glyph atlas rebuild (`kb/gizlet/raylib-perf.html` §04.6).
+pub const ZH_UI_SEED: &str = "©·–—•…›←↑→↓■▶★♥♪、。「」『』【】一三上下不与且世个中为主义乐也书予于互交亮介从仓他代以件任企休会住体何作你使保信停像儿光入全公关其具典内冷出分切列刚别到前加务动包协单即原发取口只可台号吃合吉名后向含启呈品商器回因图圆在块型域基堂墨士声备复外夜天始子字存孤安完官定实容宿导封射小尚局屏展属山岛工已布幕并序库应底店度廊建开式引弹强当录往循微快性恢情戏成我或战所打扳择按换捷授掌排接提播操收放效数整文新方无日时明星映昨是昼显普景晴暂暖暮曲更最月有服期木未本朱机权材束条来极构架柠查标样格框案档检棋植模樱橙次欢款正此步气法泡浅测浮海消深游源演灯灰炭点烧焦版物独玩现玻玉理璃生用电画界留疾白的目直看眠码硬确碧示祥秒称移空立站童第简粉系素紫红级纸绍经结统绿网置署翠翻聚背脊自致色节苍菜蓝蔚藏行衍表袋装要观视览角言计认议设识试详语请读调谢谷质起超跃跟跳转软载输过迎运近返进连退选通遵部配里量钟银长闭间限除随零需青静面音页顶项预领题馆首驰验骑骤高鹅黄黑默！（），：；？";
+
 pub fn pick<'a>(lang: Lang, en: &'a str, zh: &'a str) -> &'a str {
     if lang.is_zh() { zh } else { en }
 }
@@ -196,6 +201,38 @@ pub fn on_off(lang: Lang, b: bool) -> &'static str {
     }
 }
 
+pub fn setup_guide_lines(lang: Lang, connect_error: Option<&str>) -> Vec<String> {
+    let mut lines = if lang.is_zh() {
+        vec![
+            "书架启动器是一款自定义主屏启动器。首次安装后，质子 OS 默认不会自动授予主屏权限，因此直接点开时暂时无法读取已装应用。".into(),
+            "按以下 3 步即可启用完整主屏体验：".into(),
+            "1. 按 B 返回系统内置主屏。".into(),
+            "2. 选中「书架启动器」，按 Y 打开应用详情。".into(),
+            "3. 选择「试一试（只读试用）」或「设为主屏启动器」。".into(),
+            "你也可以现在直接按 A 进入交互式演示模式，提前体验所有布局、书架视图、主题配色与音效。".into(),
+        ]
+    } else {
+        vec![
+            "Shelf Launcher is a custom home screen. Newly installed launchers start with no Gizlet OS host permissions until you enable them.".into(),
+            "Enable it on Gizlet OS in 3 quick steps:".into(),
+            "1. Press B to return to the built-in Launcher.".into(),
+            "2. Highlight Shelf Launcher and press Y (Details).".into(),
+            "3. Choose \"Try it\" (read-only) or \"Set as home launcher\".".into(),
+            "Or press A right now to explore Interactive Demo Mode with sample shelves, themes, and sounds.".into(),
+        ]
+    };
+    if let Some(err) = connect_error
+        && !err.is_empty()
+    {
+        lines.push(if lang.is_zh() {
+            format!("宿主连接详情：{err}")
+        } else {
+            format!("Host socket detail: {err}")
+        });
+    }
+    lines
+}
+
 pub fn welcome_lines(lang: Lang) -> Vec<&'static str> {
     if lang.is_zh() {
         vec![
@@ -291,5 +328,36 @@ pub fn license_pages(lang: Lang) -> Vec<(&'static str, Vec<&'static str>)> {
                 ],
             ),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zh_seed_covers_all_zh_copy() {
+        let check = |s: &str| {
+            for ch in s.chars() {
+                if !ch.is_ascii() {
+                    assert!(
+                        ZH_UI_SEED.contains(ch),
+                        "character '{ch}' missing from ZH_UI_SEED"
+                    );
+                }
+            }
+        };
+        for line in welcome_lines(Lang::Zh) {
+            check(line);
+        }
+        for line in setup_guide_lines(Lang::Zh, None) {
+            check(&line);
+        }
+        for (title, body) in license_pages(Lang::Zh) {
+            check(title);
+            for line in body {
+                check(line);
+            }
+        }
     }
 }

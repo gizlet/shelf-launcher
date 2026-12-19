@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn groups_demo_library_into_expected_shelves() {
-        let mut demo = DemoHost::new();
+        let mut demo = DemoHost::default();
         let resp = demo.call("apps.list", serde_json::json!({})).unwrap();
         let apps: Vec<AppItem> = resp["apps"]
             .as_array()

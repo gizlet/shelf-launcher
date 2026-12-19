@@ -1,15 +1,16 @@
 id = "io.gizlet.shelf-launcher"
-version = "0.1.0"
+version = "0.1.1"
 name = "Shelf Launcher"
 kind = "app"
 category = "app"
 subcategories = ["launcher"]
 permissions = ["apps.read", "apps.launch", "status.read", "system.open", "device.control"]
-description = "Pixel-art shelf home launcher for Gizlet OS with Spotlight, Gallery, and adaptive Grid layouts, Covers/Grid/List game shelves, Light and Dark themes with ten accents, synthesized UI sounds, and CC0 8-bit menu music. Built with ZyperOS's GPL-3.0 design system and animated console art."
+description = "Calm pixel-art shelf home launcher for Gizlet OS with Spotlight, Gallery, and adaptive Grid layouts plus Covers/Grid/List shelves. Includes Light/Dark themes, ten accents, UI sound packs, and CC0 8-bit menu music built on ZyperOS's GPL-3.0 design system."
 color = "#476B00"
 license = "GPL-3.0-only"
 runtime = 1
 icon = "store/icon.png"
+pattern = "store/pattern.png"
 cover = "store/cover.png"
 screenshots = [
   "store/screenshots/01-spotlight-light.png",
@@ -25,7 +26,7 @@ screenshots = [
 zh-CN = "书架启动器"
 
 [descriptions]
-zh-CN = "专为质子 OS 打造的像素风书架主屏启动器：支持聚光灯、画廊与自适应网格三种首页布局，封面/网格/列表书架视图、浅深双色与十种主题色、三套合成界面音效与 CC0 8-bit 菜单音乐。基于 ZyperOS 的 GPL-3.0 设计体系与动画主机素材构建。"
+zh-CN = "面向质子 OS 的像素风书架主屏启动器，支持聚光灯、画廊、自适应网格首页与封面/网格/列表书架视图。内置浅深双色与十种强调色、三套界面音效及 6 首 CC0 8-bit 菜单音乐，基于 ZyperOS 的 GPL-3.0 设计体系与动画主机素材构建。"
 
 [about]
 en = "store/about.en.md"

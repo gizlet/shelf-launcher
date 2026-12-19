@@ -39,5 +39,5 @@ All six chiptune tracks were normalized to -16 LUFS MP3 in ZyperOS (`res/bgm/`, 
 
 ## Store Art (`store/`)
 
-- `store/icon.png` and `store/cover.png` — Original compositions created for Shelf Launcher (`store/generate_art.py`), incorporating selected GPL-3.0 console icons above; licensed under **GNU GPL-3.0-only**.
+- `store/icon.png` (512×512 opaque full-bleed Store & installed package icon), `store/pattern.png` (512×512 seamless transparent Store card/header motif tile), and `store/cover.png` (1920×1080 Store key art) — Original compositions created for Shelf Launcher (`store/generate_art.py`), incorporating selected GPL-3.0 console icons above; licensed under **GNU GPL-3.0-only**.
 - `store/screenshots/*.png` — Direct 1024×768 captures rendered by Shelf Launcher's `--capture` mode.

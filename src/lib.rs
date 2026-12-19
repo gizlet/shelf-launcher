@@ -8,6 +8,7 @@ pub mod design;
 pub mod fonts;
 pub mod host;
 pub mod i18n;
+pub mod shapes;
 pub mod shelves;
 pub mod sprites;
 pub mod state;

@@ -629,6 +629,11 @@ impl HomeGridRule {
     }
 }
 
+/// Responsive column count for the Shelf Grid view (4 on 4:3/1:1, 5 on wide 16:9 screens).
+pub fn shelf_grid_cols(canvas_w: f32) -> usize {
+    if canvas_w >= 1240.0 { 5 } else { 4 }
+}
+
 /// Smooth exponential damp for framerate-independent motion (`DESIGN.md` §8).
 pub fn damp(current: f32, target: f32, speed: f32, dt: f32) -> f32 {
     let alpha = 1.0 - (-speed * dt.clamp(0.0, 0.1)).exp();
