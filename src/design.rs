@@ -99,6 +99,54 @@ pub struct Canvas {
     pub offset_y: f32,
 }
 
+/// Semantic typography roles calibrated from ZyperOS `DESIGN.md` §4 so every element stays
+/// crisp and effortlessly readable on 3.5" 640×480 handhelds (R36S) as well as 720×720,
+/// 1024×768 (R36MAX2), and 1280×720 panels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeRole {
+    /// Spotlight hero shelf title (short names).
+    HeroTitle,
+    /// Spotlight hero shelf title (longer names).
+    HeroTitleLong,
+    /// Modal / Shelf / Gallery screen title.
+    ScreenTitle,
+    /// Sub-headings, welcome lead, empty states.
+    SectionHead,
+    /// Menu rows, list rows, tool items, primary CTA buttons.
+    Row,
+    /// Modal prose, descriptions, secondary metadata.
+    Body,
+    /// Top-left status bar clock (`DESIGN.md` `topbar-clock`).
+    TopClock,
+    /// Top-right battery %, volume, top bar pills (`DESIGN.md` `topbar`).
+    TopStatus,
+    /// Footer key hint labels, tab labels, dock labels, counters (`DESIGN.md` `support`).
+    Action,
+    /// Button key glyphs (`A`, `B`, `SELECT`, `L1`, `R1`) & compact badges (`DESIGN.md` `chrome`).
+    Badge,
+    /// Miniature preview captions inside Theme Editor.
+    Mini,
+}
+
+impl TypeRole {
+    /// Logical canvas size on 1024×768 and small-screen boost factor for `scale < 0.78`.
+    const fn spec(self) -> (f32, f32) {
+        match self {
+            Self::HeroTitle => (76.0, 1.00),
+            Self::HeroTitleLong => (60.0, 1.00),
+            Self::ScreenTitle => (44.0, 1.03),
+            Self::SectionHead => (34.0, 1.05),
+            Self::Row => (31.0, 1.06),
+            Self::Body => (27.0, 1.08),
+            Self::TopClock => (34.0, 1.05),
+            Self::TopStatus => (26.0, 1.08),
+            Self::Action => (25.0, 1.08),
+            Self::Badge => (22.0, 1.10),
+            Self::Mini => (19.0, 1.12),
+        }
+    }
+}
+
 impl Canvas {
     /// Computes ZyperOS-style logical canvas units (at least 1024x768) that fill the physical screen
     /// cleanly with no black bars.
@@ -139,6 +187,24 @@ impl Canvas {
 
     pub fn s(&self, u: f32) -> f32 {
         u * self.scale
+    }
+
+    /// Logical font size in canvas units for `role`, gently lifted on compact handhelds
+    /// (`640×480` / `720×720`) so physical text remains crisp and effortless to read while
+    /// keeping layout measurements (`measure(...) / c.scale`) 100% self-consistent.
+    pub fn font_u(&self, role: TypeRole) -> f32 {
+        let (base, compact_boost) = role.spec();
+        if self.scale < 0.78 {
+            let t = ((0.78 - self.scale) / 0.16).clamp(0.0, 1.0);
+            base * (1.0 + (compact_boost - 1.0) * t)
+        } else {
+            base
+        }
+    }
+
+    /// Physical pixel font size for `role`.
+    pub fn font(&self, role: TypeRole) -> f32 {
+        (self.font_u(role) * self.scale).round().max(13.0)
     }
 
     /// Snaps a thickness (border/hairline) to at least 1 physical pixel.
@@ -591,14 +657,14 @@ impl HomeGridRule {
                 still_size: 256.0,
                 cols: count,
                 rows_visible: 1,
-                label_size: 36.0,
+                label_size: 40.0,
                 gap: 28.0,
             },
             4 => Self {
                 still_size: 176.0,
                 cols: 4,
                 rows_visible: 1,
-                label_size: 28.0,
+                label_size: 32.0,
                 gap: 24.0,
             },
             5..=8 => {
@@ -607,7 +673,7 @@ impl HomeGridRule {
                     still_size: 176.0,
                     cols,
                     rows_visible: 2,
-                    label_size: 28.0,
+                    label_size: 32.0,
                     gap: 22.0,
                 }
             }
@@ -615,14 +681,14 @@ impl HomeGridRule {
                 still_size: 128.0,
                 cols: 5 + extra_cols,
                 rows_visible: 2,
-                label_size: 24.0,
+                label_size: 28.0,
                 gap: 18.0,
             },
             _ => Self {
                 still_size: 104.0,
                 cols: 6 + extra_cols,
                 rows_visible: 3,
-                label_size: 24.0,
+                label_size: 26.0,
                 gap: 16.0,
             },
         }
@@ -648,6 +714,21 @@ pub fn ease_out_cubic(t: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_handheld_fonts_meet_legibility_floors() {
+        let r36s = Canvas::fit(640, 480);
+        assert!(r36s.font(TypeRole::Badge) >= 15.0);
+        assert!(r36s.font(TypeRole::Action) >= 17.0);
+        assert!(r36s.font(TypeRole::Body) >= 18.0);
+        assert!(r36s.font(TypeRole::Row) >= 20.0);
+        assert!(r36s.font(TypeRole::TopClock) >= 22.0);
+        assert!(r36s.font(TypeRole::ScreenTitle) >= 27.0);
+
+        let max2 = Canvas::fit(1024, 768);
+        assert_eq!(max2.font(TypeRole::Row), 31.0);
+        assert_eq!(max2.font(TypeRole::Body), 27.0);
+    }
 
     #[test]
     fn default_palettes_meet_wcag_contrast() {

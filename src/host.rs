@@ -13,6 +13,62 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const ENV: &str = "GIZLET_HOST_SOCK";
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Every Gizlet OS host-proxy permission declared by Shelf Launcher (`gizlet.toml`).
+pub const ALL_PERMISSIONS: [(&str, &str, &str); 8] = [
+    (
+        "apps.read",
+        "Read Installed Apps & Services",
+        "读取已装应用与服务",
+    ),
+    ("apps.launch", "Launch & Resume Apps", "启动与恢复应用"),
+    (
+        "status.read",
+        "Battery, Network & Downloads",
+        "电池、网络与下载状态",
+    ),
+    (
+        "system.open",
+        "Open Store, Settings & Power",
+        "打开商店、设置与电源页",
+    ),
+    (
+        "device.control",
+        "Volume, Brightness & Media",
+        "音量、亮度与媒体控制",
+    ),
+    (
+        "fs.external",
+        "External Storage Browser",
+        "外置存储文件管理",
+    ),
+    (
+        "saves.manage",
+        "Save Vault Backup & Restore",
+        "存档备份、恢复与清理",
+    ),
+    (
+        "packages.manage",
+        "Storage, .gzl Install & Uninstall",
+        "存储查看、本地安装与卸载",
+    ),
+];
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostError {
     pub code: String,
@@ -166,7 +222,10 @@ pub struct NowPlaying {
     pub title: String,
     pub artist: String,
     pub state: String,
+    pub playing: bool,
+    pub background: bool,
     pub volume: u8,
+    pub commands: Vec<String>,
 }
 
 impl NowPlaying {
@@ -180,17 +239,239 @@ impl NowPlaying {
             .unwrap_or("")
             .to_string();
         let title = v["title"].as_str().unwrap_or("").to_string();
-        let state = v["state"].as_str().unwrap_or("").to_string();
         if id.is_empty() && title.is_empty() {
             return None;
         }
+        let artist = v["subtitle"]
+            .as_str()
+            .or_else(|| v["artist"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let playing = v["playing"]
+            .as_bool()
+            .unwrap_or_else(|| v["state"].as_str() == Some("playing"));
+        let state = v["state"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| if playing { "playing" } else { "paused" }.into());
+        let volume = v["music_volume"]
+            .as_u64()
+            .or_else(|| v["volume"].as_u64())
+            .unwrap_or(80)
+            .min(100) as u8;
+        let background = v["background"].as_bool().unwrap_or(true);
+        let commands = v["commands"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|c| c.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
         Some(Self {
             id,
             title,
-            artist: v["artist"].as_str().unwrap_or("").to_string(),
+            artist,
             state,
-            volume: v["volume"].as_u64().unwrap_or(100).min(100) as u8,
+            playing,
+            background,
+            volume,
+            commands,
         })
+    }
+
+    pub fn supports(&self, cmd: &str) -> bool {
+        self.commands.is_empty() || self.commands.iter().any(|c| c == cmd)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadJob {
+    pub id: String,
+    pub name: String,
+    pub repo: String,
+    pub active: bool,
+    pub removing: bool,
+    pub can_cancel: bool,
+    pub stage: Option<String>,
+    pub done: u64,
+    pub total: u64,
+}
+
+impl DownloadJob {
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let id = v["id"].as_str()?.to_string();
+        let name = v["name"].as_str().unwrap_or(&id).to_string();
+        let prog = &v["progress"];
+        let stage = prog["stage"].as_str().map(str::to_string);
+        Some(Self {
+            id,
+            name,
+            repo: v["repo"].as_str().unwrap_or("").to_string(),
+            active: v["active"].as_bool().unwrap_or(false),
+            removing: v["removing"].as_bool().unwrap_or(false),
+            can_cancel: v["can_cancel"].as_bool().unwrap_or(false),
+            stage,
+            done: prog["done"].as_u64().unwrap_or(0),
+            total: prog["total"].as_u64().unwrap_or(0),
+        })
+    }
+
+    pub fn percent(&self) -> Option<u8> {
+        if self.total == 0 {
+            None
+        } else {
+            Some(
+                ((self.done as f64 / self.total as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8,
+            )
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalVolume {
+    pub id: String,
+    pub mount: String,
+    pub fs: Option<String>,
+    pub total_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
+}
+
+impl ExternalVolume {
+    pub fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            id: v["id"].as_str()?.to_string(),
+            mount: v["mount"].as_str().unwrap_or("").to_string(),
+            fs: v["fs"].as_str().map(str::to_string),
+            total_bytes: v["total_bytes"].as_u64(),
+            free_bytes: v["free_bytes"].as_u64(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalEntry {
+    pub name: String,
+    pub kind: String,
+    pub size: Option<u64>,
+    pub modified: Option<String>,
+}
+
+impl ExternalEntry {
+    pub fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            name: v["name"].as_str()?.to_string(),
+            kind: v["kind"].as_str().unwrap_or("file").to_string(),
+            size: v["size"].as_u64(),
+            modified: v["modified"].as_str().map(str::to_string),
+        })
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.kind == "dir"
+    }
+
+    pub fn is_gzl(&self) -> bool {
+        self.kind == "file" && self.name.to_ascii_lowercase().ends_with(".gzl")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveEntry {
+    pub app_id: String,
+    pub name: String,
+    pub bytes: u64,
+    pub files: u64,
+}
+
+impl SaveEntry {
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let app_id = v["app_id"].as_str()?.to_string();
+        let name = v["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&app_id)
+            .to_string();
+        Some(Self {
+            app_id,
+            name,
+            bytes: v["bytes"].as_u64().unwrap_or(0),
+            files: v["files"].as_u64().unwrap_or(0),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageSize {
+    pub id: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeSize {
+    pub id: String,
+    pub bytes: u64,
+    pub used_by: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorageInfo {
+    pub data_total: Option<u64>,
+    pub data_free: Option<u64>,
+    pub tf1_mount: Option<String>,
+    pub tf1_total: Option<u64>,
+    pub tf1_free: Option<u64>,
+    pub apps: Vec<PackageSize>,
+    pub runtimes: Vec<RuntimeSize>,
+}
+
+impl StorageInfo {
+    pub fn from_json(v: &Value) -> Self {
+        let mut apps: Vec<PackageSize> = v["apps"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| {
+                        Some(PackageSize {
+                            id: a["id"].as_str()?.to_string(),
+                            bytes: a["bytes"].as_u64().unwrap_or(0),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        apps.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.id.cmp(&b.id)));
+
+        let runtimes: Vec<RuntimeSize> = v["runtimes"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|r| {
+                        Some(RuntimeSize {
+                            id: r["id"].as_str()?.to_string(),
+                            bytes: r["bytes"].as_u64().unwrap_or(0),
+                            used_by: r["used_by"].as_array().map_or(0, Vec::len),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Self {
+            data_total: v["data_total"].as_u64(),
+            data_free: v["data_free"].as_u64(),
+            tf1_mount: v["tf1_mount"].as_str().map(str::to_string),
+            tf1_total: v["tf1_total"].as_u64(),
+            tf1_free: v["tf1_free"].as_u64(),
+            apps,
+            runtimes,
+        }
+    }
+
+    pub fn app_bytes(&self, id: &str) -> Option<u64> {
+        self.apps.iter().find(|a| a.id == id).map(|a| a.bytes)
     }
 }
 
@@ -382,6 +663,13 @@ impl HostClient {
             .is_some_and(|all| all.iter().any(|p| p == permission))
     }
 
+    pub fn self_app_id(&self) -> &str {
+        self.hello()["app_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("io.gizlet.shelf-launcher")
+    }
+
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, HostError> {
         match self {
             Self::Live(h) => h.call(method, params),
@@ -530,6 +818,10 @@ pub struct DemoHost {
     muted: bool,
     brightness: u8,
     playing: bool,
+    media_volume: u8,
+    demo_downloads: Vec<Value>,
+    demo_saves: Vec<(String, String, u64, u64)>,
+    demo_fs: std::collections::BTreeMap<(String, String), Vec<Value>>,
 }
 
 impl DemoHost {
@@ -792,13 +1084,58 @@ impl DemoHost {
                 true,
                 false,
             ),
+            json!({
+                "id": "io.gizlet.tailscale",
+                "kind": "service",
+                "name": "Tailscale",
+                "localized_name": "Tailscale 组网",
+                "category": "network",
+                "platform": "native",
+                "tags": [],
+                "color": "#3d5a80",
+                "icon_path": Value::Null,
+                "version": "1.82.0",
+                "installed_at": now.saturating_sub(400_000),
+                "last_played_at": Value::Null,
+                "has_update": false,
+                "background": [],
+                "running": true,
+                "is_self": false,
+            }),
+            json!({
+                "id": "io.gizlet.syncthing",
+                "kind": "service",
+                "name": "Syncthing",
+                "localized_name": "Syncthing 同步",
+                "category": "network",
+                "platform": "native",
+                "tags": [],
+                "color": "#2f80ed",
+                "icon_path": Value::Null,
+                "version": "1.29.2",
+                "installed_at": now.saturating_sub(320_000),
+                "last_played_at": Value::Null,
+                "has_update": false,
+                "background": [],
+                "running": false,
+                "is_self": false,
+            }),
         ];
         let hello = json!({
             "type": "hello",
             "version": 1,
             "mode": "launcher",
             "kids_mode": false,
-            "capabilities": ["apps.read", "apps.launch", "status.read", "system.open", "device.control"],
+            "capabilities": [
+                "apps.read",
+                "apps.launch",
+                "status.read",
+                "system.open",
+                "device.control",
+                "fs.external",
+                "saves.manage",
+                "packages.manage"
+            ],
             "profile": {
                 "id": "default",
                 "name": "Player",
@@ -810,6 +1147,69 @@ impl DemoHost {
                 "ui_sounds": true
             }
         });
+        let mut demo_fs = std::collections::BTreeMap::new();
+        demo_fs.insert(
+            ("tf2".into(), "".into()),
+            vec![
+                json!({"name": "Packages", "kind": "dir", "size": Value::Null, "modified": "2026-12-19T10:00:00Z"}),
+                json!({"name": "ROMs", "kind": "dir", "size": Value::Null, "modified": "2026-12-18T14:20:00Z"}),
+                json!({"name": "Backups", "kind": "dir", "size": Value::Null, "modified": "2026-12-17T09:15:00Z"}),
+                json!({"name": "pixel-runner-1.0.gzl", "kind": "file", "size": 14_680_064, "modified": "2026-12-19T12:30:00Z"}),
+                json!({"name": "README.txt", "kind": "file", "size": 2_048, "modified": "2026-12-15T08:00:00Z"}),
+            ],
+        );
+        demo_fs.insert(
+            ("tf2".into(), "Packages".into()),
+            vec![
+                json!({"name": "retro-chess-0.4.gzl", "kind": "file", "size": 8_388_608, "modified": "2026-12-19T11:00:00Z"}),
+                json!({"name": "synth-pad-1.1.gzl", "kind": "file", "size": 11_534_336, "modified": "2026-12-18T19:45:00Z"}),
+            ],
+        );
+        demo_fs.insert(
+            ("tf2".into(), "ROMs".into()),
+            vec![
+                json!({"name": "gba", "kind": "dir", "size": Value::Null, "modified": "2026-12-18T14:20:00Z"}),
+                json!({"name": "snes", "kind": "dir", "size": Value::Null, "modified": "2026-12-18T14:20:00Z"}),
+            ],
+        );
+        demo_fs.insert(
+            ("usb0".into(), "".into()),
+            vec![
+                json!({"name": "indie-quest-2.0.gzl", "kind": "file", "size": 19_922_944, "modified": "2026-12-19T16:10:00Z"}),
+            ],
+        );
+        let demo_saves = vec![
+            (
+                "io.gizlet.overeaten".into(),
+                "Overeaten".into(),
+                1_482_752,
+                6,
+            ),
+            (
+                "io.gizlet.rustcraft".into(),
+                "Rustcraft".into(),
+                28_672_000,
+                42,
+            ),
+            (
+                "io.gizlet.gba.minish".into(),
+                "Emerald Quest".into(),
+                131_072,
+                3,
+            ),
+            (
+                "io.gizlet.port.celeste".into(),
+                "Celeste Classic".into(),
+                65_536,
+                2,
+            ),
+            (
+                "io.gizlet.snes.chrono".into(),
+                "Starlight Trigger".into(),
+                32_768,
+                1,
+            ),
+        ];
         Self {
             hello,
             apps,
@@ -817,12 +1217,37 @@ impl DemoHost {
             muted: false,
             brightness: 75,
             playing: false,
+            media_volume: 80,
+            demo_downloads: Vec::new(),
+            demo_saves,
+            demo_fs,
         }
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, HostError> {
         match method {
-            "apps.list" => Ok(json!({ "apps": self.apps })),
+            "apps.list" => {
+                let include_services = params["include_services"].as_bool().unwrap_or(false);
+                let list: Vec<Value> = self
+                    .apps
+                    .iter()
+                    .filter(|a| include_services || a["kind"] == "app")
+                    .cloned()
+                    .collect();
+                Ok(json!({ "apps": list }))
+            }
+            "apps.get" => {
+                let id = params["id"].as_str().unwrap_or("");
+                self.apps
+                    .iter()
+                    .find(|a| a["id"] == id)
+                    .cloned()
+                    .map(|app| json!({ "app": app }))
+                    .ok_or_else(|| HostError {
+                        code: "not_found".into(),
+                        message: format!("no app {id}"),
+                    })
+            }
             "status.get" => Ok(json!({
                 "battery": { "percent": 86, "charging": false },
                 "network": { "online": true, "kind": "wifi", "signal": 82, "usb_sharing": false },
@@ -830,17 +1255,40 @@ impl DemoHost {
                 "audio": { "volume": self.volume, "muted": self.muted, "output": "speaker" },
                 "brightness": self.brightness,
                 "now_playing": if self.playing {
-                    json!({ "id": "io.gizlet.live", "title": "Night Drive FM", "artist": "Gizlet Live", "state": "playing", "volume": 80 })
+                    json!({
+                        "id": "io.gizlet.live",
+                        "source": "app",
+                        "title": "Night Drive FM",
+                        "subtitle": "Gizlet Live",
+                        "album": "",
+                        "playing": true,
+                        "background": true,
+                        "music_volume": self.media_volume,
+                        "commands": ["play", "pause", "next", "previous", "stop"]
+                    })
                 } else {
                     Value::Null
                 }
             })),
-            "downloads.list" => Ok(json!({ "jobs": [] })),
+            "downloads.list" => Ok(json!({ "jobs": self.demo_downloads })),
+            "downloads.cancel" => {
+                let id = params["id"].as_str().unwrap_or("");
+                let before = self.demo_downloads.len();
+                self.demo_downloads.retain(|j| j["id"] != id);
+                if self.demo_downloads.len() == before {
+                    Err(HostError {
+                        code: "not_found".into(),
+                        message: format!("no active download for {id}"),
+                    })
+                } else {
+                    Ok(json!({}))
+                }
+            }
             "device.set_volume" => {
                 if let Some(p) = params["percent"].as_u64() {
                     self.volume = p.min(100) as u8;
                 }
-                Ok(json!({ "volume": self.volume }))
+                Ok(json!({ "percent": self.volume }))
             }
             "device.set_muted" => {
                 if let Some(m) = params["muted"].as_bool() {
@@ -852,13 +1300,215 @@ impl DemoHost {
                 if let Some(p) = params["percent"].as_u64() {
                     self.brightness = p.clamp(5, 100) as u8;
                 }
-                Ok(json!({ "brightness": self.brightness }))
+                Ok(json!({ "percent": self.brightness }))
             }
             "media.command" => {
-                if params["command"] == "stop" {
-                    self.playing = false;
+                match params["command"].as_str() {
+                    Some("play") => self.playing = true,
+                    Some("pause" | "stop") => self.playing = false,
+                    _ => {}
                 }
-                Ok(json!({ "ok": true }))
+                Ok(json!({}))
+            }
+            "media.set_volume" => {
+                if let Some(p) = params["percent"].as_u64() {
+                    self.media_volume = p.min(100) as u8;
+                }
+                Ok(json!({ "percent": self.media_volume }))
+            }
+            "fs.external.volumes" => Ok(json!({
+                "volumes": [
+                    {
+                        "id": "tf2",
+                        "mount": "/media/tf2",
+                        "fs": "exfat",
+                        "total_bytes": 128_000_000_000u64,
+                        "free_bytes": 84_500_000_000u64
+                    },
+                    {
+                        "id": "usb0",
+                        "mount": "/media/usb0",
+                        "fs": "vfat",
+                        "total_bytes": 32_000_000_000u64,
+                        "free_bytes": 21_200_000_000u64
+                    }
+                ]
+            })),
+            "fs.external.ls" => {
+                let vol = params["volume"].as_str().unwrap_or("").to_string();
+                let path = params["path"].as_str().unwrap_or("").to_string();
+                let entries = self.demo_fs.get(&(vol, path)).cloned().unwrap_or_default();
+                Ok(json!({ "entries": entries }))
+            }
+            "fs.external.mkdir" => {
+                let vol = params["volume"].as_str().unwrap_or("").to_string();
+                let path = params["path"].as_str().unwrap_or("");
+                let (parent, leaf) = match path.rsplit_once('/') {
+                    Some((p, l)) => (p.to_string(), l.to_string()),
+                    None => (String::new(), path.to_string()),
+                };
+                if leaf.is_empty() {
+                    return Err(HostError {
+                        code: "invalid_params".into(),
+                        message: "folder name required".into(),
+                    });
+                }
+                let list = self.demo_fs.entry((vol.clone(), parent)).or_default();
+                if list.iter().any(|e| e["name"] == leaf) {
+                    return Err(HostError {
+                        code: "invalid_params".into(),
+                        message: format!("{leaf} already exists"),
+                    });
+                }
+                list.push(json!({
+                    "name": leaf,
+                    "kind": "dir",
+                    "size": Value::Null,
+                    "modified": "2026-12-20T00:00:00Z"
+                }));
+                self.demo_fs.entry((vol, path.to_string())).or_default();
+                Ok(json!({}))
+            }
+            "fs.external.rm" => {
+                let vol = params["volume"].as_str().unwrap_or("").to_string();
+                let path = params["path"].as_str().unwrap_or("");
+                let (parent, leaf) = match path.rsplit_once('/') {
+                    Some((p, l)) => (p.to_string(), l.to_string()),
+                    None => (String::new(), path.to_string()),
+                };
+                if let Some(list) = self.demo_fs.get_mut(&(vol.clone(), parent)) {
+                    let before = list.len();
+                    list.retain(|e| e["name"] != leaf);
+                    if list.len() < before {
+                        self.demo_fs.remove(&(vol, path.to_string()));
+                        return Ok(json!({}));
+                    }
+                }
+                Err(HostError {
+                    code: "not_found".into(),
+                    message: format!("{path} not found"),
+                })
+            }
+            "saves.list" => {
+                let saves: Vec<Value> = self
+                    .demo_saves
+                    .iter()
+                    .map(|(id, name, bytes, files)| {
+                        json!({
+                            "app_id": id,
+                            "name": name,
+                            "bytes": bytes,
+                            "files": files
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "saves": saves }))
+            }
+            "saves.export" => {
+                let app_id = params["app_id"].as_str().unwrap_or("");
+                let dest = params["dest_in_home"].as_str().unwrap_or("backup.zip");
+                let bytes = self
+                    .demo_saves
+                    .iter()
+                    .find(|s| s.0 == app_id)
+                    .map_or(65_536, |s| s.2);
+                Ok(json!({
+                    "path": format!("/home/{dest}"),
+                    "bytes": bytes
+                }))
+            }
+            "saves.import" => {
+                let app_id = params["app_id"].as_str().unwrap_or("");
+                let (bytes, files) = self
+                    .demo_saves
+                    .iter()
+                    .find(|s| s.0 == app_id)
+                    .map_or((65_536, 2), |s| (s.2, s.3));
+                Ok(json!({
+                    "restored_files": files,
+                    "bytes": bytes
+                }))
+            }
+            "saves.clear" => {
+                let app_id = params["app_id"].as_str().unwrap_or("");
+                let mut cleared = 0u64;
+                for s in &mut self.demo_saves {
+                    if s.0 == app_id {
+                        cleared = s.2;
+                        s.2 = 0;
+                        s.3 = 0;
+                    }
+                }
+                Ok(json!({ "cleared_bytes": cleared }))
+            }
+            "packages.storage" => {
+                let app_sizes: Vec<Value> = self
+                    .apps
+                    .iter()
+                    .filter(|a| a["kind"] == "app")
+                    .enumerate()
+                    .map(|(idx, a)| {
+                        let mb = 18u64 + ((idx as u64 * 37) % 140);
+                        json!({
+                            "id": a["id"],
+                            "bytes": mb * 1024 * 1024
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "data_total": 32_000_000_000u64,
+                    "data_free": 19_400_000_000u64,
+                    "tf1_mount": "/media/tf1",
+                    "tf1_total": 64_000_000_000u64,
+                    "tf1_free": 41_800_000_000u64,
+                    "apps": app_sizes,
+                    "runtimes": [
+                        { "id": "io.gizlet.runtime.1", "bytes": 96_468_992u64, "used_by": ["io.gizlet.overeaten", "io.gizlet.rustcraft"] }
+                    ]
+                }))
+            }
+            "packages.install_local" => {
+                let path = params["path"].as_str().unwrap_or("package.gzl");
+                let stem = path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(path)
+                    .trim_end_matches(".gzl");
+                let id = format!("io.gizlet.local.{}", stem.replace('.', "-"));
+                if !self.apps.iter().any(|a| a["id"] == id) {
+                    self.apps.push(json!({
+                        "id": id,
+                        "kind": "app",
+                        "name": stem,
+                        "localized_name": stem,
+                        "category": "game",
+                        "platform": "native",
+                        "tags": [],
+                        "color": "#4b8b5b",
+                        "icon_path": Value::Null,
+                        "version": "1.0.0",
+                        "installed_at": 1_797_400_000u64,
+                        "last_played_at": Value::Null,
+                        "has_update": false,
+                        "background": [],
+                        "running": false,
+                        "is_self": false,
+                    }));
+                }
+                Ok(json!({ "id": id, "version": "1.0.0" }))
+            }
+            "packages.uninstall" => {
+                let id = params["id"].as_str().unwrap_or("");
+                let before = self.apps.len();
+                self.apps.retain(|a| a["id"] != id);
+                if self.apps.len() == before {
+                    Err(HostError {
+                        code: "not_found".into(),
+                        message: format!("no app {id} is installed"),
+                    })
+                } else {
+                    Ok(json!({ "id": id, "gc_runtimes": [] }))
+                }
             }
             "apps.launch" | "apps.resume" | "system.open" | "power.sleep" => {
                 // In desktop demo mode stay open and show a confirmation toast.
@@ -959,5 +1609,81 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parses_real_gizlet_os_media_downloads_files_saves_and_storage_schemas() {
+        let np = NowPlaying::from_json(&json!({
+            "id": "io.gizlet.live",
+            "source": "app",
+            "title": "Lo-Fi FM",
+            "subtitle": "Chill Beats",
+            "playing": true,
+            "background": true,
+            "music_volume": 75,
+            "commands": ["play", "pause", "next", "previous", "stop"]
+        }))
+        .expect("now_playing");
+        assert!(np.playing);
+        assert_eq!(np.artist, "Chill Beats");
+        assert_eq!(np.volume, 75);
+        assert!(np.supports("next"));
+        assert!(!np.supports("seek"));
+
+        let job = DownloadJob::from_json(&json!({
+            "id": "io.gizlet.demo",
+            "name": "Demo App",
+            "repo": "github.com/gizlet/demo",
+            "active": true,
+            "removing": false,
+            "can_cancel": true,
+            "progress": { "stage": "downloading", "done": 50, "total": 200 }
+        }))
+        .expect("job");
+        assert_eq!(job.percent(), Some(25));
+        assert!(job.can_cancel);
+
+        let vol = ExternalVolume::from_json(&json!({
+            "id": "tf2",
+            "mount": "/media/tf2",
+            "fs": "exfat",
+            "total_bytes": 128_000_000_000u64,
+            "free_bytes": 64_000_000_000u64
+        }))
+        .expect("vol");
+        assert_eq!(vol.id, "tf2");
+
+        let entry = ExternalEntry::from_json(&json!({
+            "name": "game.gzl",
+            "kind": "file",
+            "size": 10_485_760u64
+        }))
+        .expect("entry");
+        assert!(entry.is_gzl());
+        assert_eq!(format_bytes(entry.size.unwrap()), "10.0 MB");
+
+        let save = SaveEntry::from_json(&json!({
+            "app_id": "io.gizlet.overeaten",
+            "name": "Overeaten",
+            "bytes": 2048,
+            "files": 3
+        }))
+        .expect("save");
+        assert_eq!(save.files, 3);
+
+        let storage = StorageInfo::from_json(&json!({
+            "data_total": 30_000_000_000u64,
+            "data_free": 18_000_000_000u64,
+            "apps": [
+                { "id": "a", "bytes": 100 },
+                { "id": "b", "bytes": 500 }
+            ],
+            "runtimes": [
+                { "id": "io.gizlet.runtime.1", "bytes": 1000, "used_by": ["a", "b"] }
+            ]
+        }));
+        assert_eq!(storage.apps[0].id, "b");
+        assert_eq!(storage.app_bytes("a"), Some(100));
+        assert_eq!(storage.runtimes[0].used_by, 2);
     }
 }

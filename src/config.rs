@@ -72,6 +72,8 @@ pub struct LauncherConfig {
     pub bgm_track: usize,
     pub language: LanguageChoice,
     pub favorites: BTreeSet<String>,
+    pub hidden_shelves: BTreeSet<String>,
+    pub shelf_order: Vec<String>,
     pub welcome_seen: bool,
     pub last_shelf_key: Option<String>,
 }
@@ -99,6 +101,8 @@ impl Default for LauncherConfig {
             bgm_track: 0,
             language: LanguageChoice::Auto,
             favorites: BTreeSet::new(),
+            hidden_shelves: BTreeSet::new(),
+            shelf_order: Vec::new(),
             welcome_seen: false,
             last_shelf_key: None,
         }
@@ -164,6 +168,59 @@ impl LauncherConfig {
             self.favorites.insert(app_id.to_string());
             true
         }
+    }
+
+    pub fn is_shelf_hidden(&self, key: &str) -> bool {
+        self.hidden_shelves.contains(key)
+    }
+
+    /// Toggles visibility of `key` while ensuring at least one shelf stays visible.
+    pub fn toggle_shelf_hidden(&mut self, key: &str, all_keys: &[String]) -> Option<bool> {
+        if self.hidden_shelves.contains(key) {
+            self.hidden_shelves.remove(key);
+            Some(false)
+        } else {
+            let visible_count = all_keys
+                .iter()
+                .filter(|k| !self.hidden_shelves.contains(k.as_str()))
+                .count();
+            if visible_count <= 1 {
+                return None;
+            }
+            self.hidden_shelves.insert(key.to_string());
+            Some(true)
+        }
+    }
+
+    /// Moves `key` one step earlier (`delta < 0`) or later (`delta > 0`) in `shelf_order`.
+    pub fn move_shelf_order(&mut self, key: &str, delta: i32, current_keys: &[String]) -> bool {
+        for k in current_keys {
+            if !self.shelf_order.contains(k) {
+                self.shelf_order.push(k.clone());
+            }
+        }
+        self.shelf_order.retain(|k| current_keys.contains(k));
+        let Some(pos) = self.shelf_order.iter().position(|k| k == key) else {
+            return false;
+        };
+        let next = if delta < 0 {
+            if pos == 0 {
+                return false;
+            }
+            pos - 1
+        } else {
+            if pos + 1 >= self.shelf_order.len() {
+                return false;
+            }
+            pos + 1
+        };
+        self.shelf_order.swap(pos, next);
+        true
+    }
+
+    pub fn reset_shelf_layout(&mut self) {
+        self.hidden_shelves.clear();
+        self.shelf_order.clear();
     }
 
     /// Resolves whether dark mode is currently active given local `(hour, minute)`.

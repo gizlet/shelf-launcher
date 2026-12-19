@@ -38,7 +38,7 @@ impl Lang {
 /// Complete set of Simplified Chinese & fullwidth punctuation characters used across the UI,
 /// pre-seeded once at startup so no screen, modal, or toast ever renders `?` or triggers a
 /// mid-session glyph atlas rebuild (`kb/gizlet/raylib-perf.html` §04.6).
-pub const ZH_UI_SEED: &str = "©·–—•…›←↑→↓■▶★♥♪、。「」『』【】一三上下不与且世个中为主义乐也书予于互交亮介从仓他代以件任企休会住体何作你使保信停像儿光入全公关其具典内冷出分切列刚别到前加务动包协单即原发取口只可台号吃合吉名后向含启呈品商器回因图圆在块型域基堂墨士声备复外夜天始子字存孤安完官定实容宿导封射小尚局屏展属山岛工已布幕并序库应底店度廊建开式引弹强当录往循微快性恢情戏成我或战所打扳择按换捷授掌排接提播操收放效数整文新方无日时明星映昨是昼显普景晴暂暖暮曲更最月有服期木未本朱机权材束条来极构架柠查标样格框案档检棋植模樱橙次欢款正此步气法泡浅测浮海消深游源演灯灰炭点烧焦版物独玩现玻玉理璃生用电画界留疾白的目直看眠码硬确碧示祥秒称移空立站童第简粉系素紫红级纸绍经结统绿网置署翠翻聚背脊自致色节苍菜蓝蔚藏行衍表袋装要观视览角言计认议设识试详语请读调谢谷质起超跃跟跳转软载输过迎运近返进连退选通遵部配里量钟银长闭间限除随零需青静面音页顶项预领题馆首驰验骑骤高鹅黄黑默！（），：；？";
+pub const ZH_UI_SEED: &str = "©°·×–—•…›、。「」『』【】一三上下不与且世个中为主义乐书予二于互交亮从仓他代以件任份企休传住体何作使例保信停储像儿光入全公六关其具典内再冷出分切列刚删别到制刷前加务动助包匹区协单卡即卸压原发取口只可台号司吃合吉同名后含启品商器回因图圆在地块型域基堂墨士声备复外多夜大天夹始媒子字存孤安完官定客容导寿封射小少尚局屏展属山岛工已布幕并序库应底店度廊建开式引弹强当录往循微快态性总恢情感戏成我或战户打执扫扳找择持按换据捷授掌排接控推插搜播操支收放效数整文新方无日时明星映昨是昼显普晴暂暖暮曲更最月有服期木未本朱机权材束条极构架柠查标样格框案档检棋植模樱橙次欢款歌止正此步母气池沙没法泡浅测浮海消深清游源演灯灰炭点烧焦版物状独玉王玩现玻理璃生用电画界留略疾白的盒盘目直看眠码硬确碧示祥禁秒称移空窗立站童端第策筛简管箱粉精系素索紫红级纸组经结络统维绿网置署群翠翻聚胃背脊自至致色节范荐菜蓝蔚藏行衍表袋装要见观规视览角解言计认议设访识试该详语请读调谜谢谷质起超足跃跟跳转软载输过迎运近返进连退选通速造遵部配里重量钟银键长闭问闲间队限除险随隐零需青静面音页顶项预领题餐馆首驰验骑高鹅黄黑默！（），：；？";
 
 pub fn pick<'a>(lang: Lang, en: &'a str, zh: &'a str) -> &'a str {
     if lang.is_zh() { zh } else { en }
@@ -204,30 +204,30 @@ pub fn on_off(lang: Lang, b: bool) -> &'static str {
 pub fn setup_guide_lines(lang: Lang, connect_error: Option<&str>) -> Vec<String> {
     let mut lines = if lang.is_zh() {
         vec![
-            "书架启动器是一款自定义主屏启动器。首次安装后，质子 OS 默认不会自动授予主屏权限，因此直接点开时暂时无法读取已装应用。".into(),
-            "按以下 3 步即可启用完整主屏体验：".into(),
+            "书架启动器是一款自定义主屏启动器。首次安装后，质子 OS 默认未授予主屏代理权限，因此暂时无法读取已装应用。".into(),
+            "按以下 3 步即可开启完整主屏：".into(),
             "1. 按 B 返回系统内置主屏。".into(),
-            "2. 选中「书架启动器」，按 Y 打开应用详情。".into(),
-            "3. 选择「试一试（只读试用）」或「设为主屏启动器」。".into(),
-            "你也可以现在直接按 A 进入交互式演示模式，提前体验所有布局、书架视图、主题配色与音效。".into(),
+            "2. 选中「书架启动器」，按 Y 打开详情。".into(),
+            "3. 选择「试一试」或「设为主屏启动器」。".into(),
+            "现在按 A 可直接进入交互式演示模式，体验全部布局、搜索、工具箱与主题。".into(),
         ]
     } else {
         vec![
-            "Shelf Launcher is a custom home screen. Newly installed launchers start with no Gizlet OS host permissions until you enable them.".into(),
-            "Enable it on Gizlet OS in 3 quick steps:".into(),
+            "Shelf Launcher is a custom home screen. Newly installed launchers start without Gizlet OS host permissions until enabled.".into(),
+            "Enable full home screen mode in 3 steps:".into(),
             "1. Press B to return to the built-in Launcher.".into(),
             "2. Highlight Shelf Launcher and press Y (Details).".into(),
-            "3. Choose \"Try it\" (read-only) or \"Set as home launcher\".".into(),
-            "Or press A right now to explore Interactive Demo Mode with sample shelves, themes, and sounds.".into(),
+            "3. Choose \"Try it\" or \"Set as home launcher\".".into(),
+            "Press A right now to explore Interactive Demo Mode with sample shelves, tools, and themes.".into(),
         ]
     };
     if let Some(err) = connect_error
         && !err.is_empty()
     {
         lines.push(if lang.is_zh() {
-            format!("宿主连接详情：{err}")
+            format!("连接详情：{err}")
         } else {
-            format!("Host socket detail: {err}")
+            format!("Socket detail: {err}")
         });
     }
     lines
@@ -236,19 +236,19 @@ pub fn setup_guide_lines(lang: Lang, connect_error: Option<&str>) -> Vec<String>
 pub fn welcome_lines(lang: Lang) -> Vec<&'static str> {
     if lang.is_zh() {
         vec![
-            "书架启动器是一款面向质子 OS 的独立开源主屏启动器，完整呈现像素主机书架体验。",
-            "界面设计体系、动画主机像素图与合成界面音效源自开源项目 ZyperOS（Tarik Caramanico，GNU GPL-3.0-only），并遵循其商标声明移除官方标识与吉祥物。",
+            "独立开源的质子 OS 像素书架主屏：支持聚光灯/画廊/网格首页、A–Z 快速检索、发现商店、外置存储与存档备份。",
+            "设计体系、动画主机素材与合成音效源自 ZyperOS（Tarik Caramanico，GNU GPL-3.0-only），并遵循其商标条款移除官方标识与吉祥物。",
             "上游官网：https://zyperos.com",
             "上游源码：https://github.com/tarikbc/ZyperOS",
-            "快捷操作：START 切换首页布局/书架视图 · SELECT 打开设置与主题预览 · Y 快捷收藏 · 开机按住 SELECT 1 秒可随时回到系统内置主屏。",
+            "快捷键：START 切换布局 · X 搜索/详情 · SELECT 打开设置与工具箱 · 开机按住 SELECT 1 秒可返回系统主屏。",
         ]
     } else {
         vec![
-            "Shelf Launcher is an independent open-source home screen for Gizlet OS, bringing a calm pixel-art console shelf experience to your handheld.",
-            "Its design system, animated console sprites, and UI sounds are derived from ZyperOS by Tarik Caramanico (GNU GPL-3.0-only), with all ZyperOS marks and mascot art removed per TRADEMARK.md.",
-            "Upstream Website: https://zyperos.com",
-            "Upstream Source:  https://github.com/tarikbc/ZyperOS",
-            "Quick Tips: START cycles Home layouts & Shelf views · SELECT opens Theme, Sound & System menu · Y toggles Favorite · Hold SELECT 1s at boot to stay on System Home.",
+            "Independent shelf home screen for Gizlet OS with Spotlight/Gallery/Grid layouts, A–Z search, Store picks, Files, and Save Vault.",
+            "Design system, console sprites, and UI sounds derive from ZyperOS by Tarik Caramanico (GPL-3.0-only), with all ZyperOS marks and mascot removed.",
+            "Website: https://zyperos.com",
+            "Source:  https://github.com/tarikbc/ZyperOS",
+            "Tips: START switches layouts · X searches · SELECT opens Tools · Hold SELECT 1s at boot for Home.",
         ]
     }
 }

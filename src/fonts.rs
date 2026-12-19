@@ -214,10 +214,10 @@ impl FontBank {
         };
 
         let mut bank = Self {
-            latin_reg: FontSlot::new(pick_latin("menu.ttf", &sys_reg), 40),
-            latin_bold: FontSlot::new(pick_latin("title.ttf", &sys_bold), 56),
-            cjk_reg: FontSlot::new(pick_cjk(&sys_reg, "zh-menu.otf"), 36),
-            cjk_bold: FontSlot::new(pick_cjk(&sys_bold, "zh-title.otf"), 48),
+            latin_reg: FontSlot::new(pick_latin("menu.ttf", &sys_reg), 48),
+            latin_bold: FontSlot::new(pick_latin("title.ttf", &sys_bold), 64),
+            cjk_reg: FontSlot::new(pick_cjk(&sys_reg, "zh-menu.otf"), 44),
+            cjk_bold: FontSlot::new(pick_cjk(&sys_bold, "zh-title.otf"), 56),
             dirty_latin: true,
             dirty_cjk: true,
             frame_glyphs: Cell::new(0),
@@ -280,8 +280,7 @@ impl FontBank {
         let mut total = 0.0;
         for_each_run(text, |lat, run| {
             let slot = self.slot(lat, weight);
-            let run_size = if lat { size } else { size * 0.96 };
-            total += slot.measure_run(run, run_size);
+            total += slot.measure_run(run, size);
         });
         total
     }
@@ -291,10 +290,8 @@ impl FontBank {
         let mut drawn_glyphs = 0u32;
         for_each_run(text, |lat, run| {
             let slot = self.slot(lat, weight);
-            let run_size = if lat { size } else { size * 0.96 };
-            let y_adj = if lat { y } else { y + size * 0.02 };
-            slot.draw_run(run, cx, y_adj, run_size, color);
-            cx += slot.measure_run(run, run_size);
+            slot.draw_run(run, cx, y, size, color);
+            cx += slot.measure_run(run, size);
             drawn_glyphs += run.chars().filter(|c| !c.is_whitespace()).count() as u32;
         });
         self.frame_glyphs
