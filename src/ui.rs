@@ -1,19 +1,24 @@
 //! Complete ZyperOS-inspired UI renderer for Shelf Launcher:
-//! - Persistent top status bar & crisp bottom key legend
+//! - Single-texture `ShapeAtlas` (`RL_QUADS`) keeping every scene well below the
+//!   RK3326 / Mali-G31 Panfrost 3,500-vertex 60 FPS redline
+//! - Zero per-card scissor flushes, zero corner bleed, hollow 4-strip modal scrims
+//! - Responsive adaptation across 640×480, 720×720, 1024×768, and 1280×720+
+//! - Persistent top status bar & overlap-proof bottom key legend
 //! - Spotlight, Gallery, and Adaptive Grid Home screens with animated 256×256 console sprites
-//! - Covers carousel, Grid, and split List game shelves with deterministic fallback covers & focus sheen
-//! - 5-tab Settings overlay, Live Dual Light/Dark Theme Preview, App Details, Welcome & Licenses modals
+//! - Covers carousel, Grid, and split List game shelves with aspect-preserving icons
+//! - Setup Guide, 5-tab Menu, Live Dual Theme Preview, App Details, Welcome & Licenses modals
 //!
 //! SPDX-License-Identifier: GPL-3.0-only
 
 use crate::audio::AudioEngine;
 use crate::design::{
     Canvas, Corners, HighlightStyle, HomeGridRule, HomeLayout, Palette, Rgba, ShelfView, damp,
-    ease_out_cubic,
+    ease_out_cubic, shelf_grid_cols,
 };
 use crate::fonts::{FontBank, Weight};
 use crate::host::{AppItem, HostClient};
 use crate::i18n::{self, Lang, home_layout_name, item_count, pick, relative_time, shelf_view_name};
+use crate::shapes::{FrameStats, ShapeAtlas};
 use crate::shelves::{Shelf, platform_label};
 use crate::sprites::SpriteBank;
 use crate::state::{
@@ -27,58 +32,97 @@ pub struct RenderContext<'a> {
     pub audio: &'a AudioEngine,
     pub fonts: &'a mut FontBank,
     pub sprites: &'a mut SpriteBank,
+    pub shapes: &'a mut ShapeAtlas,
     pub dt: f32,
     pub capture_mode: bool,
 }
 
-pub fn render_frame(ctx: &mut RenderContext<'_>) {
+pub fn render_frame(ctx: &mut RenderContext<'_>) -> FrameStats {
     let screen_w = unsafe { rl::GetScreenWidth() };
     let screen_h = unsafe { rl::GetScreenHeight() };
     let c = Canvas::fit(screen_w, screen_h);
     let pal = ctx.state.palette();
     let lang = ctx.state.lang();
 
-    // Pre-learn all visible glyphs BEFORE BeginDrawing so texture atlases never mutate mid-frame.
-    prelearn_glyphs(ctx.state, ctx.host, ctx.audio, ctx.fonts);
-    ctx.fonts.flush();
+    // Only scan & expand glyph atlases when text/language/state actually changed.
+    if ctx.state.glyphs_dirty {
+        prelearn_glyphs(ctx.state, ctx.host, ctx.audio, ctx.fonts);
+        ctx.fonts.flush();
+        ctx.state.glyphs_dirty = false;
+    }
 
-    // Advance animated sprite for focused shelf only.
-    if let Some(shelf) = ctx.state.current_shelf() {
+    // Advance animated sprite for focused shelf only (skipped while occluded by large modal).
+    if matches!(ctx.state.modal, Modal::None | Modal::AppDetails { .. })
+        && let Some(shelf) = ctx.state.current_shelf()
+    {
         let key = shelf.sprite_key.clone();
         ctx.sprites.tick_focused(&key, ctx.dt);
     }
+
+    ctx.shapes.stats.reset();
+    ctx.fonts.reset_frame_stats();
+    ctx.sprites.reset_frame_stats();
 
     unsafe {
         rl::BeginDrawing();
         rl::ClearBackground(pal.ground.into());
     }
 
-    draw_top_bar(&c, &pal, ctx.state, ctx.host, ctx.fonts, ctx.capture_mode);
+    let full_modal = matches!(
+        ctx.state.modal,
+        Modal::SetupGuide { .. }
+            | Modal::Welcome
+            | Modal::Menu { .. }
+            | Modal::ThemeEditor { .. }
+            | Modal::Licenses { .. }
+    );
 
-    match ctx.state.screen {
-        Screen::Home => draw_home(&c, &pal, ctx),
-        Screen::Shelf => draw_shelf(&c, &pal, ctx),
+    draw_top_bar(
+        &c,
+        &pal,
+        ctx.state,
+        ctx.host,
+        ctx.fonts,
+        ctx.shapes,
+        ctx.capture_mode,
+    );
+
+    // Opaque modal occlusion culling (`kb/gizlet/raylib-perf.html` §04.1):
+    // skip drawing the occluded center screen & bottom footer behind full modals.
+    if !full_modal {
+        match ctx.state.screen {
+            Screen::Home => draw_home(&c, &pal, ctx),
+            Screen::Shelf => draw_shelf(&c, &pal, ctx),
+        }
+
+        draw_footer(&c, &pal, ctx.state, ctx.host, ctx.fonts, ctx.shapes, lang);
     }
 
-    draw_footer(&c, &pal, ctx.state, ctx.fonts, lang);
-
-    // Modals over dimmed scrim_menu
+    // Modals over hollow 4-strip scrim_menu (zero alpha overdraw under opaque modal cards).
     match ctx.state.modal.clone() {
         Modal::None => {}
-        Modal::Welcome => draw_welcome_modal(&c, &pal, ctx.state, ctx.fonts),
+        Modal::SetupGuide { connect_error } => draw_setup_guide_modal(
+            &c,
+            &pal,
+            connect_error.as_deref(),
+            ctx.state,
+            ctx.fonts,
+            ctx.shapes,
+        ),
+        Modal::Welcome => draw_welcome_modal(&c, &pal, ctx.state, ctx.fonts, ctx.shapes),
         Modal::AppDetails { app_id, row } => {
             draw_app_details_modal(&c, &pal, &app_id, row, ctx);
         }
         Modal::Menu { tab, row } => {
             draw_menu_modal(
-                &c, &pal, tab, row, ctx.state, ctx.host, ctx.audio, ctx.fonts,
+                &c, &pal, tab, row, ctx.state, ctx.host, ctx.audio, ctx.fonts, ctx.shapes,
             );
         }
         Modal::ThemeEditor { row } => {
-            draw_theme_editor_modal(&c, &pal, row, ctx.state, ctx.fonts);
+            draw_theme_editor_modal(&c, &pal, row, ctx.state, ctx.fonts, ctx.shapes);
         }
         Modal::Licenses { page } => {
-            draw_licenses_modal(&c, &pal, page, ctx.state, ctx.fonts);
+            draw_licenses_modal(&c, &pal, page, ctx.state, ctx.fonts, ctx.shapes);
         }
     }
 
@@ -91,11 +135,19 @@ pub fn render_frame(ctx: &mut RenderContext<'_>) {
             toast.is_warning,
             ctx.state.config.corners,
             ctx.fonts,
+            ctx.shapes,
         );
     }
 
     unsafe {
         rl::EndDrawing();
+    }
+
+    FrameStats {
+        shape_quads: ctx.shapes.stats.shape_quads,
+        text_quads: ctx.fonts.frame_glyph_quads(),
+        sprite_quads: ctx.sprites.frame_sprite_quads(),
+        scissor_calls: ctx.shapes.stats.scissor_calls + ctx.fonts.frame_scissor_calls(),
     }
 }
 
@@ -122,6 +174,15 @@ fn prelearn_glyphs(state: &AppState, host: &HostClient, audio: &AudioEngine, fon
         fonts.learn(&np.title);
         fonts.learn(&np.artist);
     }
+    if let Modal::SetupGuide { connect_error } = &state.modal {
+        for line in i18n::setup_guide_lines(lang, connect_error.as_deref()) {
+            fonts.learn(&line);
+        }
+    } else {
+        for line in i18n::setup_guide_lines(lang, None) {
+            fonts.learn(&line);
+        }
+    }
     for line in i18n::welcome_lines(lang) {
         fonts.learn(line);
     }
@@ -143,111 +204,21 @@ fn prelearn_glyphs(state: &AppState, host: &HostClient, audio: &AudioEngine, fon
         fonts.learn(l);
         fonts.learn(v);
     }
-    // Common bilingual UI labels
-    fonts.learn("书架启动器 · 聚光灯画廊网格封面列表收藏最近原生游戏应用移植打开启动恢复详情设置主题配色声音系统关于欢迎来源致谢开源协议返回关闭切换确认取消试用模式只读儿童模式已静音更新下载中个款作品小时分钟天前昨天刚刚尚未游玩上游项目官网源码按住秒回到系统内置主屏");
+    // Pre-seed every Chinese & punctuation character used anywhere in the UI once.
+    fonts.learn(i18n::ZH_UI_SEED);
 }
 
 // ---------------------------------------------------------------------------
-// Primitive helpers
+// Key legend helper
 // ---------------------------------------------------------------------------
 
-fn draw_panel(
-    rect: rl::Rectangle,
-    corners: Corners,
-    radius_px: f32,
-    fill: Rgba,
-    border: Option<(Rgba, f32)>,
-) {
-    let r = corners.roundness(radius_px, rect.width, rect.height);
-    unsafe {
-        if r > 0.001 {
-            rl::DrawRectangleRounded(rect, r, 10, fill.into());
-            if let Some((bc, thick)) = border {
-                rl::DrawRectangleRoundedLinesEx(rect, r, 10, thick, bc.into());
-            }
-        } else {
-            rl::DrawRectangleRec(rect, fill.into());
-            if let Some((bc, thick)) = border {
-                rl::DrawRectangleLinesEx(rect, thick, bc.into());
-            }
-        }
-    }
-}
-
-fn draw_pill(rect: rl::Rectangle, fill: Rgba, border: Option<(Rgba, f32)>) {
-    unsafe {
-        rl::DrawRectangleRounded(rect, 1.0, 12, fill.into());
-        if let Some((bc, thick)) = border {
-            rl::DrawRectangleRoundedLinesEx(rect, 1.0, 12, thick, bc.into());
-        }
-    }
-}
-
-fn draw_soft_shadow(rect: rl::Rectangle, corners: Corners, radius_px: f32, lift: f32, dark: bool) {
-    let base_a: u8 = if dark { 76 } else { 32 };
-    for step in [2.0f32, 1.0] {
-        let spread = lift * 0.45 * step;
-        let sr = rl::Rectangle {
-            x: rect.x - spread * 0.5,
-            y: rect.y + lift * 0.55 * step,
-            width: rect.width + spread,
-            height: rect.height + spread * 0.7,
-        };
-        let a = (base_a as f32 / step) as u8;
-        draw_panel(
-            sr,
-            corners,
-            radius_px + spread * 0.4,
-            Rgba::rgba(10, 12, 10, a),
-            None,
-        );
-    }
-}
-
-fn draw_heart(cx: f32, cy: f32, size: f32, color: Rgba) {
-    let r = size * 0.28;
-    let c: rl::Color = color.into();
-    unsafe {
-        rl::DrawCircleV(
-            rl::Vector2 {
-                x: cx - r * 0.85,
-                y: cy - r * 0.35,
-            },
-            r,
-            c,
-        );
-        rl::DrawCircleV(
-            rl::Vector2 {
-                x: cx + r * 0.85,
-                y: cy - r * 0.35,
-            },
-            r,
-            c,
-        );
-        rl::DrawTriangle(
-            rl::Vector2 {
-                x: cx - r * 1.78,
-                y: cy - r * 0.1,
-            },
-            rl::Vector2 {
-                x: cx,
-                y: cy + r * 1.85,
-            },
-            rl::Vector2 {
-                x: cx + r * 1.78,
-                y: cy - r * 0.1,
-            },
-            c,
-        );
-    }
-}
-
-/// Draws a circular or pill button badge + label, returning total width consumed.
+/// Draws a circular or pill button badge + label, returning total logical width consumed.
 #[allow(clippy::too_many_arguments)]
 fn draw_key_hint(
     c: &Canvas,
     pal: &Palette,
     fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
     ux: f32,
     uy: f32,
     glyph: &str,
@@ -270,7 +241,7 @@ fn draw_key_hint(
     } else {
         pal.text_soft
     };
-    draw_pill(badge_rect, badge_fill, Some((pal.edge, c.px(1.5))));
+    shapes.pill(badge_rect, badge_fill, Some((pal.edge, c.px(1.5))));
     fonts.draw_centered(
         glyph,
         badge_rect.x + badge_rect.width * 0.5,
@@ -296,16 +267,35 @@ fn draw_key_hint(
     glyph_w_u + 10.0 + label_w_u
 }
 
+fn measure_key_hint_u(
+    c: &Canvas,
+    fonts: &FontBank,
+    glyph: &str,
+    label: &str,
+    is_pill: bool,
+) -> f32 {
+    let h = 28.0;
+    let glyph_w_u = if is_pill {
+        (fonts.measure(glyph, c.s(18.0), Weight::Bold) / c.scale + 18.0).max(46.0)
+    } else {
+        h
+    };
+    let label_w_u = fonts.measure(label, c.s(22.0), Weight::Regular) / c.scale;
+    glyph_w_u + 10.0 + label_w_u
+}
+
 // ---------------------------------------------------------------------------
 // Persistent Top Bar & Bottom Footer (`DESIGN.md` §§11.4, 11.12)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn draw_top_bar(
     c: &Canvas,
     pal: &Palette,
     state: &AppState,
     host: &HostClient,
     fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
     capture_mode: bool,
 ) {
     let lang = state.lang();
@@ -322,13 +312,26 @@ fn draw_top_bar(
         pal.text_soft,
     );
 
-    // Contextual pill badges next to clock (Preview / Kids / Downloads / Now Playing)
+    // Contextual pill badges next to clock (Demo / Preview / Kids / Downloads / Now Playing)
     let mut badge_x = 36.0 + fonts.measure(&clock, c.s(28.0), Weight::Bold) / c.scale + 20.0;
-    if host.is_preview() {
+    if state.setup_mode {
         badge_x += draw_status_pill(
             c,
             pal,
             fonts,
+            shapes,
+            badge_x,
+            top_y + 1.0,
+            pick(lang, "Demo Mode", "演示模式"),
+            pal.raised,
+            pal.accent_ink,
+        ) + 12.0;
+    } else if host.is_preview() {
+        badge_x += draw_status_pill(
+            c,
+            pal,
+            fonts,
+            shapes,
             badge_x,
             top_y + 1.0,
             pick(lang, "Preview · Read-only", "试用模式 · 只读"),
@@ -340,6 +343,7 @@ fn draw_top_bar(
             c,
             pal,
             fonts,
+            shapes,
             badge_x,
             top_y + 1.0,
             pick(lang, "Kids Mode", "儿童模式"),
@@ -357,6 +361,7 @@ fn draw_top_bar(
             c,
             pal,
             fonts,
+            shapes,
             badge_x,
             top_y + 1.0,
             &dl_txt,
@@ -375,6 +380,7 @@ fn draw_top_bar(
             c,
             pal,
             fonts,
+            shapes,
             badge_x,
             top_y + 1.0,
             &np_txt,
@@ -386,7 +392,7 @@ fn draw_top_bar(
     // Top-right: Battery + Percentage + Network + Volume
     let mut rx = c.w - 36.0;
 
-    // Battery icon (38 x 20 units)
+    // Battery icon (38 x 20 units) — pure ShapeAtlas quads
     let bat_w = 38.0;
     let bat_h = 20.0;
     let bat_y = top_y + 5.0;
@@ -400,24 +406,26 @@ fn draw_top_bar(
         pal.text_soft
     };
     let bat_rect = c.rect(rx, bat_y, bat_w, bat_h);
-    unsafe {
-        rl::DrawRectangleRoundedLinesEx(bat_rect, 0.35, 6, c.px(2.2), bat_col.into());
-        // Battery terminal nub
-        rl::DrawRectangleRounded(
-            c.rect(rx + bat_w + 1.0, bat_y + 5.5, 4.0, 9.0),
-            0.5,
-            4,
-            bat_col.into(),
-        );
-        // Inner charge fill
-        let fill_w = ((bat_w - 8.0) * (pct as f32 / 100.0)).max(2.0);
-        rl::DrawRectangleRounded(
-            c.rect(rx + 4.0, bat_y + 4.0, fill_w, bat_h - 8.0),
-            0.25,
-            4,
-            bat_col.into(),
-        );
-    }
+    shapes.panel(
+        bat_rect,
+        Corners::Rounded,
+        c.s(4.0),
+        pal.ground,
+        Some((bat_col, c.px(2.0))),
+    );
+    // Battery terminal nub
+    shapes.rounded_rect(
+        c.rect(rx + bat_w + 1.0, bat_y + 5.5, 4.0, 9.0),
+        c.s(2.0),
+        bat_col,
+    );
+    // Inner charge fill
+    let fill_w = ((bat_w - 8.0) * (pct as f32 / 100.0)).max(2.0);
+    shapes.rounded_rect(
+        c.rect(rx + 4.0, bat_y + 4.0, fill_w, bat_h - 8.0),
+        c.s(2.0),
+        bat_col,
+    );
 
     if state.profile.battery_percent {
         rx -= 10.0;
@@ -440,7 +448,7 @@ fn draw_top_bar(
         rx -= 18.0;
     }
 
-    // Network indicator (3 crisp bars or USB/offline dot)
+    // Network indicator (3 crisp bars or offline dot)
     if state.status.network_online {
         let bars = if state.status.network_signal >= 70 {
             3
@@ -455,27 +463,16 @@ fn draw_top_bar(
             let bx = rx + i as f32 * 8.0;
             let by = bat_y + bat_h - bh;
             let col = if i < bars { pal.text_soft } else { pal.track };
-            unsafe {
-                rl::DrawRectangleRounded(c.rect(bx, by, 5.0, bh), 0.4, 4, col.into());
-            }
+            shapes.rounded_rect(c.rect(bx, by, 5.0, bh), c.s(2.0), col);
         }
         rx -= 16.0;
     } else {
         rx -= 14.0;
-        unsafe {
-            rl::DrawCircleV(
-                rl::Vector2 {
-                    x: c.x(rx + 6.0),
-                    y: c.y(bat_y + bat_h * 0.5),
-                },
-                c.s(4.5),
-                pal.track.into(),
-            );
-        }
+        shapes.circle(c.x(rx + 6.0), c.y(bat_y + bat_h * 0.5), c.s(4.5), pal.track);
         rx -= 14.0;
     }
 
-    // Volume indicator (muted or subtle level)
+    // Volume indicator
     let vol_txt = if state.status.muted {
         pick(lang, "MUTE", "静音").to_string()
     } else {
@@ -501,6 +498,7 @@ fn draw_status_pill(
     c: &Canvas,
     pal: &Palette,
     fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
     ux: f32,
     uy: f32,
     text: &str,
@@ -511,12 +509,20 @@ fn draw_status_pill(
     let tw_u = fonts.measure(text, sz, Weight::Regular) / c.scale;
     let pw = tw_u + 24.0;
     let ph = 28.0;
-    draw_pill(c.rect(ux, uy, pw, ph), fill, Some((pal.edge, c.px(1.5))));
+    shapes.pill(c.rect(ux, uy, pw, ph), fill, Some((pal.edge, c.px(1.5))));
     fonts.draw(text, c.x(ux + 12.0), c.y(uy + 4.0), sz, Weight::Regular, fg);
     pw
 }
 
-fn draw_footer(c: &Canvas, pal: &Palette, state: &AppState, fonts: &FontBank, lang: Lang) {
+fn draw_footer(
+    c: &Canvas,
+    pal: &Palette,
+    state: &AppState,
+    host: &HostClient,
+    fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
+    lang: Lang,
+) {
     let fy = c.h - 48.0;
     let (a_lbl, b_lbl) = if state.profile.swap_ab {
         ("B", "A")
@@ -524,7 +530,6 @@ fn draw_footer(c: &Canvas, pal: &Palette, state: &AppState, fonts: &FontBank, la
         ("A", "B")
     };
 
-    // Subtle divider hair above footer? ZyperOS keeps ground open with clean spacing.
     match state.screen {
         Screen::Home => {
             let mut x = 36.0;
@@ -532,21 +537,52 @@ fn draw_footer(c: &Canvas, pal: &Palette, state: &AppState, fonts: &FontBank, la
                 c,
                 pal,
                 fonts,
+                shapes,
                 x,
                 fy,
                 "SELECT",
                 pick(lang, "Menu", "菜单"),
                 true,
                 false,
-            ) + 26.0;
+            ) + 22.0;
             let next_layout = home_layout_name(lang, state.config.home_layout.next());
-            let _ = draw_key_hint(c, pal, fonts, x, fy, "START", next_layout, true, false);
+            x += draw_key_hint(
+                c,
+                pal,
+                fonts,
+                shapes,
+                x,
+                fy,
+                "START",
+                next_layout,
+                true,
+                false,
+            ) + 22.0;
+            if state.setup_mode || host.is_preview() {
+                let back_lbl = if state.setup_mode {
+                    pick(lang, "Setup", "启用引导")
+                } else {
+                    pick(lang, "Exit", "退出")
+                };
+                x += draw_key_hint(c, pal, fonts, shapes, x, fy, b_lbl, back_lbl, false, false)
+                    + 22.0;
+            }
 
-            if !state.shelves.is_empty() {
+            let open_lbl = pick(lang, "Open", "打开");
+            let open_w = measure_key_hint_u(c, fonts, a_lbl, open_lbl, false);
+            let right_start = c.w - 36.0 - open_w;
+
+            if !state.shelves.is_empty() && right_start - x >= 60.0 {
                 let counter = format!("{} / {}", state.shelf_idx + 1, state.shelves.len());
+                // Prefer exact horizontal center unless left hints push close.
+                let cx = if x + 36.0 < c.w * 0.5 && c.w * 0.5 + 36.0 < right_start {
+                    c.w * 0.5
+                } else {
+                    (x + right_start) * 0.5
+                };
                 fonts.draw_centered(
                     &counter,
-                    c.x(c.w * 0.5),
+                    c.x(cx),
                     c.y(fy + 3.0),
                     c.s(22.0),
                     Weight::Regular,
@@ -554,14 +590,12 @@ fn draw_footer(c: &Canvas, pal: &Palette, state: &AppState, fonts: &FontBank, la
                 );
             }
 
-            let open_lbl = pick(lang, "Open", "打开");
-            let open_w =
-                28.0 + 10.0 + fonts.measure(open_lbl, c.s(22.0), Weight::Regular) / c.scale;
             draw_key_hint(
                 c,
                 pal,
                 fonts,
-                c.w - 36.0 - open_w,
+                shapes,
+                right_start,
                 fy,
                 a_lbl,
                 open_lbl,
@@ -575,19 +609,23 @@ fn draw_footer(c: &Canvas, pal: &Palette, state: &AppState, fonts: &FontBank, la
                 c,
                 pal,
                 fonts,
+                shapes,
                 x,
                 fy,
                 b_lbl,
                 pick(lang, "Shelves", "书架"),
                 false,
                 false,
-            ) + 24.0;
+            ) + 20.0;
             let next_view = shelf_view_name(lang, state.current_shelf_view().next());
-            x += draw_key_hint(c, pal, fonts, x, fy, "START", next_view, true, false) + 24.0;
-            let _ = draw_key_hint(
+            x += draw_key_hint(
+                c, pal, fonts, shapes, x, fy, "START", next_view, true, false,
+            ) + 20.0;
+            x += draw_key_hint(
                 c,
                 pal,
                 fonts,
+                shapes,
                 x,
                 fy,
                 "X",
@@ -596,11 +634,25 @@ fn draw_footer(c: &Canvas, pal: &Palette, state: &AppState, fonts: &FontBank, la
                 false,
             );
 
-            if let Some(shelf) = state.current_shelf() {
+            let fav_lbl = pick(lang, "Favorite", "收藏");
+            let play_lbl = if state.current_app().is_some_and(|a| a.running) {
+                pick(lang, "Resume", "恢复")
+            } else {
+                pick(lang, "Play", "启动")
+            };
+            let play_w = measure_key_hint_u(c, fonts, a_lbl, play_lbl, false);
+            let fav_w = measure_key_hint_u(c, fonts, "Y", fav_lbl, false);
+            let play_x = c.w - 36.0 - play_w;
+            let fav_x = play_x - 20.0 - fav_w;
+
+            if let Some(shelf) = state.current_shelf()
+                && fav_x - x >= 54.0
+            {
                 let counter = format!("{} / {}", state.item_idx + 1, shelf.apps.len());
+                let cx = (x + fav_x) * 0.5;
                 fonts.draw_centered(
                     &counter,
-                    c.x(c.w * 0.56),
+                    c.x(cx),
                     c.y(fy + 3.0),
                     c.s(22.0),
                     Weight::Regular,
@@ -608,37 +660,10 @@ fn draw_footer(c: &Canvas, pal: &Palette, state: &AppState, fonts: &FontBank, la
                 );
             }
 
-            let fav_lbl = pick(lang, "Favorite", "收藏");
-            let play_lbl = if state.current_app().is_some_and(|a| a.running) {
-                pick(lang, "Resume", "恢复")
-            } else {
-                pick(lang, "Play", "启动")
-            };
-            let play_w =
-                28.0 + 10.0 + fonts.measure(play_lbl, c.s(22.0), Weight::Regular) / c.scale;
-            let fav_w = 28.0 + 10.0 + fonts.measure(fav_lbl, c.s(22.0), Weight::Regular) / c.scale;
             draw_key_hint(
-                c,
-                pal,
-                fonts,
-                c.w - 36.0 - play_w,
-                fy,
-                a_lbl,
-                play_lbl,
-                false,
-                true,
+                c, pal, fonts, shapes, play_x, fy, a_lbl, play_lbl, false, true,
             );
-            draw_key_hint(
-                c,
-                pal,
-                fonts,
-                c.w - 36.0 - play_w - 22.0 - fav_w,
-                fy,
-                "Y",
-                fav_lbl,
-                false,
-                false,
-            );
+            draw_key_hint(c, pal, fonts, shapes, fav_x, fy, "Y", fav_lbl, false, false);
         }
     }
 }
@@ -650,8 +675,12 @@ fn draw_footer(c: &Canvas, pal: &Palette, state: &AppState, fonts: &FontBank, la
 fn draw_home(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     let lang = ctx.state.lang();
     if let Some(warn) = ctx.state.permission_warning.clone() {
-        let box_rect = c.rect(112.0, 260.0, c.w - 224.0, 210.0);
-        draw_panel(
+        let bw = (c.w - 160.0).min(800.0);
+        let bh = 220.0;
+        let bx = (c.w - bw) * 0.5;
+        let by = (c.h - bh) * 0.48;
+        let box_rect = c.rect(bx, by, bw, bh);
+        ctx.shapes.panel(
             box_rect,
             ctx.state.config.corners,
             c.s(20.0),
@@ -661,19 +690,19 @@ fn draw_home(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         ctx.fonts.draw_centered(
             pick(lang, "Permission Needed", "需要应用权限"),
             c.x(c.w * 0.5),
-            c.y(296.0),
+            c.y(by + 36.0),
             c.s(34.0),
             Weight::Bold,
             pal.warning,
         );
         let lines = ctx
             .fonts
-            .wrap_lines(&warn, c.s(c.w - 300.0), c.s(24.0), Weight::Regular);
+            .wrap_lines(&warn, c.s(bw - 80.0), c.s(24.0), Weight::Regular);
         for (i, line) in lines.iter().enumerate() {
             ctx.fonts.draw_centered(
                 line,
                 c.x(c.w * 0.5),
-                c.y(352.0 + i as f32 * 34.0),
+                c.y(by + 92.0 + i as f32 * 34.0),
                 c.s(24.0),
                 Weight::Regular,
                 pal.text_soft,
@@ -721,11 +750,16 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     let shelf = ctx.state.shelves[idx].clone();
     let sys_mark = pal.system_mark(shelf.color);
 
-    // Left hero typography block
-    let left_x = 84.0;
-    let title_y = 178.0;
-    // Signature system accent rule above title
-    draw_pill(c.rect(left_x, title_y - 24.0, 56.0, 7.0), sys_mark, None);
+    // Constrain hero composition horizontally on ultra-wide windows, and center vertically
+    // between top bar and dock so 720x720 (1:1) and 1280x720 (16:9) both balance cleanly.
+    let dock_y = c.h - 216.0;
+    let hero_zone_top = 74.0;
+    let hero_zone_h = (dock_y - hero_zone_top).max(360.0);
+    let hero_cy = hero_zone_top + hero_zone_h * 0.48;
+
+    let content_w = c.w.min(1180.0);
+    let content_x0 = (c.w - content_w) * 0.5;
+    let left_x = content_x0 + 84.0;
 
     let title = shelf.short_name(zh);
     let title_sz = if title.chars().count() > 8 {
@@ -733,20 +767,27 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     } else {
         72.0
     };
+    let has_subtitle = shelf.full_name(zh) != title;
+    let left_block_h = title_sz + 14.0 + if has_subtitle { 38.0 } else { 0.0 } + 52.0 + 46.0;
+    let title_y = hero_cy - left_block_h * 0.5;
+
+    // Signature system accent rule above title
+    ctx.shapes
+        .pill(c.rect(left_x, title_y - 24.0, 56.0, 7.0), sys_mark, None);
+
     ctx.fonts.draw_marquee(
         title,
         c.x(left_x),
         c.y(title_y),
-        c.s(c.w * 0.44),
+        c.s(content_w * 0.44),
         c.s(title_sz),
         Weight::Bold,
         pal.text,
         ctx.state.focus_age,
     );
 
-    // Full subtitle if distinct from short name
     let mut meta_y = title_y + title_sz + 14.0;
-    if shelf.full_name(zh) != title {
+    if has_subtitle {
         ctx.fonts.draw(
             shelf.full_name(zh),
             c.x(left_x),
@@ -774,18 +815,18 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     let cta_txt = if shelf.key == "apps" {
         pick(lang, "Open apps", "打开应用")
     } else {
-        pick(lang, "Open games", "浏览作品")
+        pick(lang, "Open games", "打开作品")
     };
     let cta_w = 56.0 + ctx.fonts.measure(cta_txt, c.s(24.0), Weight::Bold) / c.scale;
     let cta_rect = c.rect(left_x, cta_y, cta_w, 46.0);
-    draw_panel(
+    ctx.shapes.panel(
         cta_rect,
         ctx.state.config.corners,
         c.s(23.0),
         pal.surface,
         Some((pal.edge, c.px(2.0))),
     );
-    draw_pill(
+    ctx.shapes.pill(
         c.rect(left_x + 9.0, cta_y + 9.0, 28.0, 28.0),
         pal.accent,
         None,
@@ -809,18 +850,16 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
 
     // Right hero animated 256×256 console illustration
     let hero_size = 312.0;
-    let hero_x = c.w - 84.0 - hero_size;
-    let hero_y = 122.0;
-    // Soft ambient radial shadow under console
-    unsafe {
-        rl::DrawEllipse(
-            c.x(hero_x + hero_size * 0.5) as i32,
-            c.y(hero_y + hero_size - 16.0) as i32,
-            c.s(hero_size * 0.34),
-            c.s(18.0),
-            Rgba::rgba(17, 19, 16, if pal.dark { 90 } else { 36 }).into(),
-        );
-    }
+    let hero_x = content_x0 + content_w - 84.0 - hero_size;
+    let hero_y = hero_cy - hero_size * 0.5;
+    // Soft ambient radial floor shadow (1 quad = 4 vertices!)
+    ctx.shapes.oval_shadow(
+        c.x(hero_x + hero_size * 0.5),
+        c.y(hero_y + hero_size - 12.0),
+        c.s(hero_size * 0.36),
+        c.s(20.0),
+        Rgba::rgba(17, 19, 16, if pal.dark { 110 } else { 48 }),
+    );
     ctx.sprites.draw_animated(
         &shelf.sprite_key,
         c.rect(hero_x, hero_y, hero_size, hero_size),
@@ -828,7 +867,6 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     );
 
     // Bottom 5-icon unframed dock (`DESIGN.md` §11.1)
-    let dock_y = c.h - 216.0;
     let slot_w = 148.0;
     let visible_slots: i32 = 5.min(count as i32);
     let half = visible_slots / 2;
@@ -836,7 +874,6 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
 
     for offset in -half..=half {
         let s_idx = ((idx as i32 + offset).rem_euclid(count as i32)) as usize;
-        // Avoid duplicates when count < 5
         if count < 5 && (idx as i32 + offset < 0 || idx as i32 + offset >= count as i32) {
             continue;
         }
@@ -865,7 +902,7 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
             match ctx.state.config.highlight {
                 HighlightStyle::Border => {
                     let ring = c.rect(ix - 12.0, iy - 12.0, icon_sz + 24.0, icon_sz + 24.0);
-                    draw_panel(
+                    ctx.shapes.panel(
                         ring,
                         ctx.state.config.corners,
                         c.s(20.0),
@@ -875,14 +912,14 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
                 }
                 HighlightStyle::Lift => {
                     let tile = c.rect(ix - 10.0, iy - 10.0, icon_sz + 20.0, icon_sz + 20.0);
-                    draw_soft_shadow(
+                    ctx.shapes.soft_shadow(
                         tile,
                         ctx.state.config.corners,
                         c.s(18.0),
                         c.s(12.0),
                         pal.dark,
                     );
-                    draw_panel(
+                    ctx.shapes.panel(
                         tile,
                         ctx.state.config.corners,
                         c.s(18.0),
@@ -891,7 +928,7 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
                     );
                 }
                 HighlightStyle::Bar => {
-                    draw_pill(
+                    ctx.shapes.pill(
                         c.rect(cx - 28.0, dock_y + 124.0, 56.0, 7.0),
                         pal.accent_ink,
                         None,
@@ -941,6 +978,13 @@ fn draw_home_gallery(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     let idx = ctx.state.shelf_idx;
     let center_x = c.w * 0.5;
 
+    let hsz = 360.0;
+    let total_block_h = hsz + 120.0;
+    let zone_top = 76.0;
+    let zone_h = (c.h - 140.0).max(total_block_h);
+    let hy = zone_top + (zone_h - total_block_h) * 0.45;
+    let neighbor_offset = (c.w * 0.33).clamp(320.0, 420.0);
+
     // Neighbor sprites (left & right)
     if count > 1 {
         for dir in [-1i32, 1i32] {
@@ -950,8 +994,8 @@ fn draw_home_gallery(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
             let n_idx = ((idx as i32 + dir).rem_euclid(count as i32)) as usize;
             let ns = &ctx.state.shelves[n_idx];
             let nsz = 196.0;
-            let nx = center_x + dir as f32 * 340.0 - nsz * 0.5;
-            let ny = 192.0;
+            let nx = center_x + dir as f32 * neighbor_offset - nsz * 0.5;
+            let ny = hy + (hsz - nsz) * 0.5;
             ctx.sprites.draw_still(
                 &ns.sprite_key,
                 c.rect(nx, ny, nsz, nsz),
@@ -970,13 +1014,11 @@ fn draw_home_gallery(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
 
     // Center hero animated sprite (360u)
     let shelf = ctx.state.shelves[idx].clone();
-    let hsz = 360.0;
     let hx = center_x - hsz * 0.5;
-    let hy = 104.0;
     match ctx.state.config.highlight {
         HighlightStyle::Border => {
             let ring = c.rect(hx - 14.0, hy - 14.0, hsz + 28.0, hsz + 28.0);
-            draw_panel(
+            ctx.shapes.panel(
                 ring,
                 ctx.state.config.corners,
                 c.s(28.0),
@@ -986,14 +1028,14 @@ fn draw_home_gallery(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         }
         HighlightStyle::Lift => {
             let card = c.rect(hx - 14.0, hy - 14.0, hsz + 28.0, hsz + 28.0);
-            draw_soft_shadow(
+            ctx.shapes.soft_shadow(
                 card,
                 ctx.state.config.corners,
                 c.s(28.0),
                 c.s(14.0),
                 pal.dark,
             );
-            draw_panel(
+            ctx.shapes.panel(
                 card,
                 ctx.state.config.corners,
                 c.s(28.0),
@@ -1002,7 +1044,7 @@ fn draw_home_gallery(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
             );
         }
         HighlightStyle::Bar => {
-            draw_pill(
+            ctx.shapes.pill(
                 c.rect(center_x - 42.0, hy + hsz + 12.0, 84.0, 8.0),
                 pal.accent_ink,
                 None,
@@ -1060,13 +1102,17 @@ fn draw_home_grid(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         + (total_rows.min(rule.rows_visible).saturating_sub(1) as f32) * rule.gap;
     let start_y = area_top + ((area_h - content_h) * 0.5).max(0.0);
 
-    unsafe {
-        rl::BeginScissorMode(
-            0,
-            c.y(area_top - 16.0) as i32,
-            c.screen_w as i32,
-            c.s(area_h + 32.0) as i32,
-        );
+    let needs_scissor = total_rows > rule.rows_visible || ctx.state.anim_home_scroll > 0.5;
+    if needs_scissor {
+        ctx.shapes.stats.scissor_calls += 1;
+        unsafe {
+            rl::BeginScissorMode(
+                0,
+                c.y(area_top - 16.0) as i32,
+                c.screen_w as i32,
+                c.s(area_h + 32.0) as i32,
+            );
+        }
     }
 
     for i in 0..count {
@@ -1104,14 +1150,14 @@ fn draw_home_grid(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         if is_focus {
             match ctx.state.config.highlight {
                 HighlightStyle::Border => {
-                    draw_soft_shadow(
+                    ctx.shapes.soft_shadow(
                         card_rect,
                         ctx.state.config.corners,
                         c.s(18.0),
                         c.s(8.0),
                         pal.dark,
                     );
-                    draw_panel(
+                    ctx.shapes.panel(
                         card_rect,
                         ctx.state.config.corners,
                         c.s(18.0),
@@ -1120,14 +1166,14 @@ fn draw_home_grid(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
                     );
                 }
                 HighlightStyle::Lift => {
-                    draw_soft_shadow(
+                    ctx.shapes.soft_shadow(
                         card_rect,
                         ctx.state.config.corners,
                         c.s(18.0),
                         c.s(14.0),
                         pal.dark,
                     );
-                    draw_panel(
+                    ctx.shapes.panel(
                         card_rect,
                         ctx.state.config.corners,
                         c.s(18.0),
@@ -1136,21 +1182,21 @@ fn draw_home_grid(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
                     );
                 }
                 HighlightStyle::Bar => {
-                    draw_soft_shadow(
+                    ctx.shapes.soft_shadow(
                         card_rect,
                         ctx.state.config.corners,
                         c.s(18.0),
                         c.s(7.0),
                         pal.dark,
                     );
-                    draw_panel(
+                    ctx.shapes.panel(
                         card_rect,
                         ctx.state.config.corners,
                         c.s(18.0),
                         pal.surface,
                         Some((pal.hairline, c.px(1.5))),
                     );
-                    draw_pill(
+                    ctx.shapes.pill(
                         c.rect(ux + cell_w * 0.5 - 26.0, uy + cell_h - 10.0, 52.0, 6.0),
                         pal.accent_ink,
                         None,
@@ -1195,8 +1241,10 @@ fn draw_home_grid(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         );
     }
 
-    unsafe {
-        rl::EndScissorMode();
+    if needs_scissor {
+        unsafe {
+            rl::EndScissorMode();
+        }
     }
 
     // Selected shelf caption bar above footer
@@ -1247,7 +1295,7 @@ fn draw_shelf(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         .fonts
         .measure(shelf.full_name(zh), c.s(34.0), Weight::Bold)
         / c.scale;
-    draw_pill(
+    ctx.shapes.pill(
         c.rect(92.0, hy + 40.0, title_w_u.min(180.0), 5.0),
         sys_mark,
         None,
@@ -1287,8 +1335,9 @@ fn draw_shelf_covers(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderC
         HighlightStyle::Border => 1.07,
         HighlightStyle::None => 1.10,
     };
-    let stride = 286.0;
-    let row_cy = 320.0;
+    let stride = if c.w >= 1240.0 { 302.0 } else { 286.0 };
+    let title_y = c.h - 178.0;
+    let row_cy = 128.0 + (title_y - 128.0) * 0.46;
 
     // Draw outer cards first, then focused card last so shadows/rings sit cleanly on top.
     let mut order: Vec<usize> = (0..count).collect();
@@ -1308,6 +1357,10 @@ fn draw_shelf_covers(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderC
         let cw = base_w * sc;
         let ch = base_h * sc;
         let cx = center_x + delta * stride;
+        // Skip cards completely outside horizontal viewport (`kb/gizlet/raylib-perf.html` §04.1).
+        if cx + cw * 0.5 < -16.0 || cx - cw * 0.5 > c.w + 16.0 {
+            continue;
+        }
         let lift_y = if is_focus && ctx.state.config.highlight == HighlightStyle::Lift {
             -12.0
         } else {
@@ -1321,7 +1374,7 @@ fn draw_shelf_covers(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderC
             } else {
                 10.0
             };
-            draw_soft_shadow(
+            ctx.shapes.soft_shadow(
                 rect,
                 ctx.state.config.corners,
                 c.s(18.0),
@@ -1335,7 +1388,7 @@ fn draw_shelf_covers(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderC
                     cw + 16.0,
                     ch + 16.0,
                 );
-                draw_panel(
+                ctx.shapes.panel(
                     ring,
                     ctx.state.config.corners,
                     c.s(22.0),
@@ -1360,23 +1413,23 @@ fn draw_shelf_covers(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderC
             if is_focus { ctx.state.sheen_t } else { 1.0 },
             ctx.fonts,
             ctx.sprites,
+            ctx.shapes,
             zh,
         );
     }
 
     if ctx.state.config.highlight == HighlightStyle::Bar {
-        draw_pill(
-            c.rect(center_x - 36.0, row_cy + base_h * 0.57 + 8.0, 72.0, 7.0),
+        ctx.shapes.pill(
+            c.rect(center_x - 36.0, row_cy + base_h * 0.57 + 10.0, 72.0, 7.0),
             pal.accent_ink,
             None,
         );
     }
 
-    // Focused game title, favorite heart, and metadata line below carousel (`DESIGN.md` §11.1)
+    // Focused game title, favorite heart, and metadata line below carousel
     let app = &shelf.apps[ctx.state.item_idx];
     let title = app.display_name(zh);
     let is_fav = ctx.state.config.favorites.contains(&app.id) && shelf.key != "favorites";
-    let title_y = c.h - 178.0;
     let title_sz = c.s(42.0);
     let max_title_w = c.s(c.w - 160.0);
     let meas_w = ctx
@@ -1386,10 +1439,10 @@ fn draw_shelf_covers(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderC
     let heart_pad = if is_fav { c.s(36.0) } else { 0.0 };
     let start_x = c.x(center_x) - (meas_w + heart_pad) * 0.5;
     if is_fav {
-        draw_heart(
+        ctx.shapes.heart(
             start_x + c.s(14.0),
             c.y(title_y + 22.0),
-            c.s(24.0),
+            c.s(26.0),
             pal.favorite,
         );
     }
@@ -1436,13 +1489,13 @@ fn draw_shelf_grid(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         return;
     }
 
-    let cols = 4usize;
+    let cols = shelf_grid_cols(c.w);
     let margin_x = 48.0;
     let gap = 22.0;
     let card_w = (c.w - margin_x * 2.0 - gap * (cols as f32 - 1.0)) / cols as f32;
-    let card_h = card_w * 1.05;
     let area_top = 132.0;
     let area_h = c.h - 270.0;
+    let card_h = (card_w * 1.04).min((area_h - gap) * 0.54);
 
     let focus_row = ctx.state.item_idx / cols;
     let row_step = card_h + gap;
@@ -1455,13 +1508,17 @@ fn draw_shelf_grid(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         ctx.dt,
     );
 
-    unsafe {
-        rl::BeginScissorMode(
-            0,
-            c.y(area_top - 10.0) as i32,
-            c.screen_w as i32,
-            c.s(area_h + 20.0) as i32,
-        );
+    let needs_scissor = max_scroll > 0.5 || ctx.state.anim_grid_scroll > 0.5;
+    if needs_scissor {
+        ctx.shapes.stats.scissor_calls += 1;
+        unsafe {
+            rl::BeginScissorMode(
+                0,
+                c.y(area_top - 10.0) as i32,
+                c.screen_w as i32,
+                c.s(area_h + 20.0) as i32,
+            );
+        }
     }
 
     for (i, app) in shelf.apps.iter().enumerate() {
@@ -1469,7 +1526,7 @@ fn draw_shelf_grid(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         let col = i % cols;
         let ux = margin_x + col as f32 * (card_w + gap);
         let uy = area_top + r as f32 * row_step - ctx.state.anim_grid_scroll;
-        if uy + card_h < area_top - 20.0 || uy > area_top + area_h + 20.0 {
+        if uy + card_h < area_top - 16.0 || uy > area_top + area_h + 16.0 {
             continue;
         }
         let is_focus = i == ctx.state.item_idx;
@@ -1481,7 +1538,7 @@ fn draw_shelf_grid(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
             card_h + boost * 2.0,
         );
         if is_focus {
-            draw_soft_shadow(
+            ctx.shapes.soft_shadow(
                 rect,
                 ctx.state.config.corners,
                 c.s(14.0),
@@ -1498,7 +1555,7 @@ fn draw_shelf_grid(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
                     card_w + boost * 2.0 + 12.0,
                     card_h + boost * 2.0 + 12.0,
                 );
-                draw_panel(
+                ctx.shapes.panel(
                     ring,
                     ctx.state.config.corners,
                     c.s(18.0),
@@ -1520,12 +1577,15 @@ fn draw_shelf_grid(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
             1.0,
             ctx.fonts,
             ctx.sprites,
+            ctx.shapes,
             zh,
         );
     }
 
-    unsafe {
-        rl::EndScissorMode();
+    if needs_scissor {
+        unsafe {
+            rl::EndScissorMode();
+        }
     }
 
     let app = &shelf.apps[ctx.state.item_idx];
@@ -1566,7 +1626,7 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
 
     // Two-column split (`DESIGN.md` §11.39): left scrollable list, right large preview card.
     let list_x = 40.0;
-    let list_w = c.w * 0.54;
+    let list_w = (c.w * 0.54).min(680.0);
     let top_y = 138.0;
     let row_h = 56.0;
     let visible_rows = ((c.h - 216.0) / row_h).floor().max(4.0) as usize;
@@ -1587,7 +1647,7 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         let row_rect = c.rect(list_x, ry, list_w, row_h - 6.0);
 
         if is_focus {
-            draw_panel(
+            ctx.shapes.panel(
                 row_rect,
                 ctx.state.config.corners,
                 c.s(14.0),
@@ -1603,10 +1663,10 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         };
         let mut tx = list_x + 18.0;
         if ctx.state.config.favorites.contains(&app.id) {
-            draw_heart(
+            ctx.shapes.heart(
                 c.x(tx + 8.0),
                 c.y(ry + (row_h - 6.0) * 0.5),
-                c.s(16.0),
+                c.s(18.0),
                 if is_focus {
                     pal.on_accent
                 } else {
@@ -1617,7 +1677,7 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         }
 
         let badge_w = if app.has_update || app.running {
-            72.0
+            42.0
         } else {
             18.0
         };
@@ -1649,10 +1709,10 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         }
 
         if app.running {
-            draw_play_tri(
+            ctx.shapes.play_tri(
                 c.x(list_x + list_w - 22.0),
                 c.y(ry + (row_h - 6.0) * 0.5),
-                c.s(13.0),
+                c.s(16.0),
                 if is_focus {
                     pal.on_accent
                 } else {
@@ -1660,33 +1720,30 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
                 },
             );
         } else if app.has_update {
-            unsafe {
-                rl::DrawCircleV(
-                    rl::Vector2 {
-                        x: c.x(list_x + list_w - 22.0),
-                        y: c.y(ry + (row_h - 6.0) * 0.5),
-                    },
-                    c.s(5.5),
-                    if is_focus {
-                        pal.on_accent
-                    } else {
-                        pal.accent_ink
-                    }
-                    .into(),
-                );
-            }
+            ctx.shapes.circle(
+                c.x(list_x + list_w - 22.0),
+                c.y(ry + (row_h - 6.0) * 0.5),
+                c.s(5.5),
+                if is_focus {
+                    pal.on_accent
+                } else {
+                    pal.accent_ink
+                },
+            );
         }
     }
 
-    // Right preview panel
+    // Right preview panel (vertically centered in the list area on tall 1:1 screens)
     let right_x = list_x + list_w + 36.0;
-    let right_w = c.w - right_x - 40.0;
+    let right_w = (c.w - right_x - 40.0).max(200.0);
     let card_sz = right_w.min(310.0);
+    let card_h = card_sz * 1.06;
     let card_x = right_x + (right_w - card_sz) * 0.5;
-    let card_y = top_y + 4.0;
+    let avail_h = (c.h - top_y - 84.0).max(card_h + 74.0);
+    let card_y = top_y + ((avail_h - (card_h + 70.0)) * 0.35).max(4.0);
     let app = &shelf.apps[ctx.state.item_idx];
-    let card_rect = c.rect(card_x, card_y, card_sz, card_sz * 1.06);
-    draw_soft_shadow(
+    let card_rect = c.rect(card_x, card_y, card_sz, card_h);
+    ctx.shapes.soft_shadow(
         card_rect,
         ctx.state.config.corners,
         c.s(18.0),
@@ -1706,11 +1763,12 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         ctx.state.sheen_t,
         ctx.fonts,
         ctx.sprites,
+        ctx.shapes,
         zh,
     );
 
     let now = unix_now();
-    let info_y = card_y + card_sz * 1.06 + 22.0;
+    let info_y = card_y + card_h + 22.0;
     ctx.fonts.draw_centered(
         &format!(
             "{}  ·  v{}",
@@ -1733,8 +1791,8 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
     );
 }
 
-/// Draws a cover card: real `icon_path` framed cleanly, OR a deterministic ZyperOS-style
-/// procedural cover with era accents, faint console watermark, and bold legible title (`DESIGN.md` §11.1).
+/// Draws a cover card using pure `ShapeAtlas` quads (ZERO per-card scissor flushes,
+/// ZERO square corner bleed, 1:1 aspect-preserving real app icons!).
 #[allow(clippy::too_many_arguments)]
 fn draw_cover_card(
     c: &Canvas,
@@ -1749,6 +1807,7 @@ fn draw_cover_card(
     sheen_t: f32,
     fonts: &FontBank,
     sprites: &mut SpriteBank,
+    shapes: &mut ShapeAtlas,
     zh: bool,
 ) {
     let base_col = app
@@ -1765,288 +1824,386 @@ fn draw_cover_card(
     };
     let radius = c.s(16.0);
 
-    draw_panel(rect, corners, radius, card_bg, None);
+    // Base card shell with crisp 1.5px hairline border baked cleanly in `RL_QUADS`.
+    shapes.panel(
+        rect,
+        corners,
+        radius,
+        card_bg,
+        Some((pal.hairline, c.px(1.5))),
+    );
 
-    // Clip decorative layers cleanly inside card bounds
-    unsafe {
-        rl::BeginScissorMode(
-            rect.x.floor() as i32,
-            rect.y.floor() as i32,
-            rect.width.ceil() as i32,
-            rect.height.ceil() as i32,
-        );
-    }
+    let safe_pad = (radius * 0.72).max(c.s(8.0));
 
     if let Some(icon_tex) = sprites.app_icon(app.icon_path.as_deref()) {
-        // Real installed app icon drawn cleanly edge-to-edge on card
+        // Real installed app icon: keep 1:1 aspect ratio inside a crisp inset frame so
+        // square icons never stretch or poke past the rounded card corners.
         let src = rl::Rectangle {
             x: 0.0,
             y: 0.0,
             width: icon_tex.width as f32,
             height: icon_tex.height as f32,
         };
+        let inner_w = (rect.width - safe_pad * 2.0).max(16.0);
+        let top_h = (rect.height * 0.64 - safe_pad).max(16.0);
+        let icon_side = inner_w.min(top_h).max(16.0);
+        let ix = rect.x + (rect.width - icon_side) * 0.5;
+        let iy = rect.y + safe_pad + (top_h - icon_side) * 0.45;
+        let dest = rl::Rectangle {
+            x: ix,
+            y: iy,
+            width: icon_side,
+            height: icon_side,
+        };
         let tint = if dim_toward_ground > 0.0 {
-            Rgba::rgb(220, 220, 220)
+            Rgba::rgb(225, 225, 225)
         } else {
             Rgba::rgb(255, 255, 255)
         };
+        sprites.record_quad();
         unsafe {
             rl::DrawTexturePro(
                 icon_tex,
                 src,
-                rect,
+                dest,
                 rl::Vector2 { x: 0.0, y: 0.0 },
                 0.0,
                 tint.into(),
             );
         }
+        // Dark lower caption band matching the procedural cards for consistent shelf rhythm
+        draw_card_title_band(c, pal, app, rect, corners, radius, 0.34, fonts, shapes, zh);
     } else {
         // ZyperOS deterministic procedural cover (`DESIGN.md` §11.1):
-        // geometric band/disc + faint console watermark + high-contrast title band.
+        // All decorative shapes stay strictly within safe_pad so corners NEVER bleed!
         let shape_kind = hash % 3;
-        let shape_col = accent2.with_alpha(if dim_toward_ground > 0.0 { 70 } else { 110 });
-        unsafe {
-            match shape_kind {
-                0 => {
-                    // Sunset disc
-                    rl::DrawCircleV(
-                        rl::Vector2 {
-                            x: rect.x + rect.width * 0.72,
-                            y: rect.y + rect.height * 0.28,
-                        },
-                        rect.width * 0.34,
-                        shape_col.into(),
-                    );
-                }
-                1 => {
-                    // Two crisp diagonal/horizontal bands
-                    rl::DrawRectangleRec(
-                        rl::Rectangle {
-                            x: rect.x,
-                            y: rect.y + rect.height * 0.16,
-                            width: rect.width,
-                            height: rect.height * 0.14,
-                        },
-                        shape_col.into(),
-                    );
-                    rl::DrawRectangleRec(
-                        rl::Rectangle {
-                            x: rect.x,
-                            y: rect.y + rect.height * 0.35,
-                            width: rect.width,
-                            height: rect.height * 0.06,
-                        },
-                        shape_col.into(),
-                    );
-                }
-                _ => {
-                    // Corner quarter-circle + stripe
-                    rl::DrawCircleV(
-                        rl::Vector2 {
-                            x: rect.x + rect.width,
-                            y: rect.y,
-                        },
-                        rect.width * 0.56,
-                        shape_col.into(),
-                    );
-                }
+        let shape_col = accent2.with_alpha(if dim_toward_ground > 0.0 { 72 } else { 112 });
+        match shape_kind {
+            0 => {
+                // Inset sunset disc
+                let disc_r = (rect.width * 0.24).min(rect.height * 0.22);
+                shapes.circle(
+                    rect.x + rect.width * 0.34,
+                    rect.y + rect.height * 0.28,
+                    disc_r,
+                    shape_col,
+                );
             }
-        }
-
-        // Faint console watermark in top-right corner
-        let wm_sz = rect.width * 0.44;
-        sprites.draw_still(
-            &shelf.sprite_key,
-            rl::Rectangle {
-                x: rect.x + rect.width - wm_sz - rect.width * 0.06,
-                y: rect.y + rect.height * 0.06,
-                width: wm_sz,
-                height: wm_sz,
-            },
-            Rgba::rgba(255, 255, 255, 115),
-        );
-
-        // Dark rounded lower overlay inside the card (keeps corners 100% crisp with zero bleed)
-        let inset = c.px(2.0);
-        let band_h = rect.height * 0.46;
-        let band_rect = rl::Rectangle {
-            x: rect.x + inset,
-            y: rect.y + rect.height - band_h - inset,
-            width: (rect.width - inset * 2.0).max(1.0),
-            height: band_h,
-        };
-        draw_panel(
-            band_rect,
-            corners,
-            (radius - inset).max(0.0),
-            Rgba::rgba(14, 16, 15, 198),
-            None,
-        );
-
-        // Crisp hard-left cover typography (`DESIGN.md` §11.1)
-        let pad_x = rect.width * 0.09;
-        let title_sz = (rect.width * 0.135).clamp(16.0, 34.0);
-        let lines = fonts.wrap_lines(
-            app.display_name(zh),
-            rect.width - pad_x * 2.0,
-            title_sz,
-            Weight::Bold,
-        );
-        let shown = lines.len().min(3);
-        let line_step = title_sz * 1.15;
-        let text_bottom = rect.y + rect.height - rect.height * 0.11;
-        let start_y = text_bottom - shown as f32 * line_step;
-        for (li, line) in lines.iter().take(shown).enumerate() {
-            fonts.draw(
-                line,
-                rect.x + pad_x,
-                start_y + li as f32 * line_step,
-                title_sz,
-                Weight::Bold,
-                Rgba::rgb(245, 244, 238),
-            );
-        }
-        // System signature color rule under title
-        unsafe {
-            rl::DrawRectangleRounded(
-                rl::Rectangle {
-                    x: rect.x + pad_x,
-                    y: text_bottom + 4.0,
-                    width: rect.width * 0.24,
-                    height: (rect.height * 0.018).max(3.0),
-                },
-                1.0,
-                4,
-                pal.accent.into(),
-            );
-        }
-    }
-
-    // One-shot focus sheen sweep (`DESIGN.md` §11.1), inset cleanly inside rounded corners
-    if is_focus && sheen_t < 1.0 {
-        let sx = rect.x - rect.width * 0.3 + (rect.width * 1.6) * ease_out_cubic(sheen_t);
-        let alpha = ((1.0 - sheen_t) * 52.0) as u8;
-        let pad = radius * 0.65;
-        let sw = (rect.width * 0.18).min((rect.x + rect.width - pad - sx).max(0.0));
-        if sw > 1.0 {
-            unsafe {
-                rl::DrawRectangleRounded(
+            1 => {
+                // Two crisp inset horizontal accent pills
+                shapes.rounded_rect(
                     rl::Rectangle {
-                        x: sx.max(rect.x + pad),
-                        y: rect.y + pad,
-                        width: sw,
-                        height: (rect.height - pad * 2.0).max(1.0),
+                        x: rect.x + safe_pad,
+                        y: rect.y + rect.height * 0.17,
+                        width: (rect.width - safe_pad * 2.0).max(1.0),
+                        height: rect.height * 0.12,
                     },
-                    0.5,
-                    6,
-                    Rgba::rgba(255, 255, 255, alpha).into(),
+                    c.s(6.0),
+                    shape_col,
+                );
+                shapes.rounded_rect(
+                    rl::Rectangle {
+                        x: rect.x + safe_pad,
+                        y: rect.y + rect.height * 0.33,
+                        width: ((rect.width - safe_pad * 2.0) * 0.62).max(1.0),
+                        height: rect.height * 0.055,
+                    },
+                    c.s(4.0),
+                    shape_col,
+                );
+            }
+            _ => {
+                // Nested geometric rings strictly inside upper area
+                let big_r = (rect.width * 0.23).min(rect.height * 0.21);
+                shapes.circle(
+                    rect.x + rect.width * 0.72,
+                    rect.y + rect.height * 0.27,
+                    big_r,
+                    shape_col,
+                );
+                shapes.circle(
+                    rect.x + rect.width * 0.30,
+                    rect.y + rect.height * 0.34,
+                    big_r * 0.48,
+                    shape_col.with_alpha(shape_col.a / 2),
                 );
             }
         }
+
+        // Faint console watermark in top-right safe corner
+        let wm_sz = rect.width * 0.42;
+        sprites.draw_still(
+            &shelf.sprite_key,
+            rl::Rectangle {
+                x: rect.x + rect.width - wm_sz - safe_pad * 0.8,
+                y: rect.y + safe_pad * 0.8,
+                width: wm_sz,
+                height: wm_sz,
+            },
+            Rgba::rgba(255, 255, 255, 118),
+        );
+
+        draw_card_title_band(c, pal, app, rect, corners, radius, 0.45, fonts, shapes, zh);
     }
 
-    unsafe {
-        rl::EndScissorMode();
+    // One-shot feathered focus sheen sweep (4 vertices, zero scissor!)
+    if is_focus && sheen_t < 1.0 {
+        let inset = safe_pad;
+        let inner_w = (rect.width - inset * 2.0).max(1.0);
+        let sw = inner_w * 0.36;
+        let sx = rect.x + inset + (inner_w - sw) * ease_out_cubic(sheen_t);
+        let alpha = ((1.0 - sheen_t) * 64.0) as u8;
+        shapes.sheen(
+            rl::Rectangle {
+                x: sx,
+                y: rect.y + inset,
+                width: sw,
+                height: (rect.height - inset * 2.0).max(1.0),
+            },
+            Rgba::rgba(255, 255, 255, alpha),
+        );
     }
 
-    // 1px hairline border (`DESIGN.md` §3.5)
-    draw_panel(
-        rect,
-        corners,
-        radius,
-        Rgba::rgba(0, 0, 0, 0),
-        Some((pal.hairline, c.px(1.5))),
-    );
-
-    // Art badges at top-left (`DESIGN.md` §11.1 `artbadge`): vector running / update / favorite discs
+    // Art badges at top-left (`DESIGN.md` §11.1 `artbadge`): 12 vertices per badge!
     let badge_d = (rect.width * 0.15).clamp(20.0, 36.0);
-    let mut bx = rect.x + badge_d * 0.5 + rect.width * 0.05;
-    let by = rect.y + badge_d * 0.5 + rect.width * 0.05;
+    let mut bx = rect.x + badge_d * 0.5 + rect.width * 0.055;
+    let by = rect.y + badge_d * 0.5 + rect.width * 0.055;
     if app.running {
-        draw_badge_disc(bx, by, badge_d, pal);
-        draw_play_tri(bx + 1.0, by, badge_d * 0.44, pal.accent_ink);
+        draw_badge_disc(shapes, bx, by, badge_d, pal);
+        shapes.play_tri(bx + 1.0, by, badge_d * 0.46, pal.accent_ink);
         bx += badge_d + 6.0;
     }
     if app.has_update {
-        draw_badge_disc(bx, by, badge_d, pal);
-        draw_up_arrow(bx, by, badge_d * 0.48, pal.accent_ink);
+        draw_badge_disc(shapes, bx, by, badge_d, pal);
+        shapes.up_arrow(bx, by, badge_d * 0.48, pal.accent_ink);
         bx += badge_d + 6.0;
     }
     if is_fav && !is_focus {
-        draw_badge_disc(bx, by, badge_d, pal);
-        draw_heart(bx, by, badge_d * 0.52, pal.favorite);
+        draw_badge_disc(shapes, bx, by, badge_d, pal);
+        shapes.heart(bx, by, badge_d * 0.54, pal.favorite);
     }
 }
 
-fn draw_badge_disc(cx: f32, cy: f32, diam: f32, pal: &Palette) {
-    unsafe {
-        rl::DrawCircleV(
-            rl::Vector2 { x: cx, y: cy + 2.0 },
-            diam * 0.5,
-            Rgba::rgba(17, 19, 16, if pal.dark { 110 } else { 60 }).into(),
+#[allow(clippy::too_many_arguments)]
+fn draw_card_title_band(
+    c: &Canvas,
+    pal: &Palette,
+    app: &AppItem,
+    rect: rl::Rectangle,
+    corners: Corners,
+    radius: f32,
+    height_frac: f32,
+    fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
+    zh: bool,
+) {
+    let inset = c.px(2.0);
+    let band_h = rect.height * height_frac;
+    let band_rect = rl::Rectangle {
+        x: rect.x + inset,
+        y: rect.y + rect.height - band_h - inset,
+        width: (rect.width - inset * 2.0).max(1.0),
+        height: band_h,
+    };
+    shapes.panel(
+        band_rect,
+        corners,
+        (radius - inset).max(0.0),
+        Rgba::rgba(14, 16, 15, 206),
+        None,
+    );
+
+    let pad_x = rect.width * 0.09;
+    let title_sz = (rect.width * 0.132).clamp(15.0, 32.0);
+    let max_lines = if height_frac < 0.40 { 2 } else { 3 };
+    let lines = fonts.wrap_lines(
+        app.display_name(zh),
+        rect.width - pad_x * 2.0,
+        title_sz,
+        Weight::Bold,
+    );
+    let shown = lines.len().min(max_lines);
+    let line_step = title_sz * 1.14;
+    let text_bottom = rect.y + rect.height - rect.height * 0.105;
+    let start_y = text_bottom - shown as f32 * line_step;
+    for (li, line) in lines.iter().take(shown).enumerate() {
+        fonts.draw(
+            line,
+            rect.x + pad_x,
+            start_y + li as f32 * line_step,
+            title_sz,
+            Weight::Bold,
+            Rgba::rgb(245, 244, 238),
         );
-        rl::DrawCircleV(rl::Vector2 { x: cx, y: cy }, diam * 0.5, pal.surface.into());
     }
+    shapes.pill(
+        rl::Rectangle {
+            x: rect.x + pad_x,
+            y: text_bottom + 4.0,
+            width: rect.width * 0.24,
+            height: (rect.height * 0.018).max(3.0),
+        },
+        pal.accent,
+        None,
+    );
 }
 
-fn draw_play_tri(cx: f32, cy: f32, size: f32, color: Rgba) {
-    let half_h = size * 0.52;
-    let half_w = size * 0.46;
-    unsafe {
-        rl::DrawTriangle(
-            rl::Vector2 {
-                x: cx - half_w * 0.75,
-                y: cy - half_h,
-            },
-            rl::Vector2 {
-                x: cx - half_w * 0.75,
-                y: cy + half_h,
-            },
-            rl::Vector2 {
-                x: cx + half_w,
-                y: cy,
-            },
-            color.into(),
-        );
-    }
-}
-
-fn draw_up_arrow(cx: f32, cy: f32, size: f32, color: Rgba) {
-    let c: rl::Color = color.into();
-    let head = size * 0.45;
-    let stem_w = (size * 0.24).max(2.0);
-    let stem_h = size * 0.52;
-    unsafe {
-        rl::DrawTriangle(
-            rl::Vector2 {
-                x: cx,
-                y: cy - size * 0.55,
-            },
-            rl::Vector2 {
-                x: cx - head,
-                y: cy - size * 0.02,
-            },
-            rl::Vector2 {
-                x: cx + head,
-                y: cy - size * 0.02,
-            },
-            c,
-        );
-        rl::DrawRectangleRec(
-            rl::Rectangle {
-                x: cx - stem_w * 0.5,
-                y: cy - size * 0.08,
-                width: stem_w,
-                height: stem_h,
-            },
-            c,
-        );
-    }
+fn draw_badge_disc(shapes: &mut ShapeAtlas, cx: f32, cy: f32, diam: f32, pal: &Palette) {
+    shapes.circle(
+        cx,
+        cy + 2.0,
+        diam * 0.5,
+        Rgba::rgba(17, 19, 16, if pal.dark { 110 } else { 60 }),
+    );
+    shapes.circle(cx, cy, diam * 0.5, pal.surface);
 }
 
 // ---------------------------------------------------------------------------
-// Modals: 5-Tab Menu, Live Dual Theme Preview, App Details, Welcome, Licenses
+// Modals: Setup Guide, 5-Tab Menu, Live Dual Theme Preview, App Details, Welcome, Licenses
 // ---------------------------------------------------------------------------
+
+fn draw_setup_guide_modal(
+    c: &Canvas,
+    pal: &Palette,
+    connect_error: Option<&str>,
+    state: &AppState,
+    fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
+) {
+    let lang = state.lang();
+    let mw = (c.w - 112.0).min(880.0);
+    let mh = (c.h - 108.0).min(620.0);
+    let mx = (c.w - mw) * 0.5;
+    let my = (c.h - mh) * 0.5;
+    let panel = c.rect(mx, my, mw, mh);
+
+    let modal_r = match state.config.corners {
+        Corners::Square => 0.0,
+        Corners::Rounded => c.s(24.0),
+    };
+    shapes.scrim_around(c.screen_w, c.screen_h, panel, modal_r, pal.scrim_menu);
+    shapes.soft_shadow(panel, state.config.corners, c.s(24.0), c.s(16.0), pal.dark);
+    shapes.panel(
+        panel,
+        state.config.corners,
+        c.s(24.0),
+        pal.surface,
+        Some((pal.edge, c.px(2.5))),
+    );
+
+    shapes.pill(
+        c.rect(mx + 36.0, my + 28.0, 68.0, 8.0),
+        pal.accent_ink,
+        None,
+    );
+    fonts.draw(
+        pick(lang, "Enable Shelf Launcher", "启用书架启动器"),
+        c.x(mx + 36.0),
+        c.y(my + 48.0),
+        c.s(38.0),
+        Weight::Bold,
+        pal.text,
+    );
+    fonts.draw(
+        pick(
+            lang,
+            "Opened directly without Gizlet OS host launcher permissions",
+            "当前以普通应用方式打开，尚未接入质子 OS 主屏代理",
+        ),
+        c.x(mx + 36.0),
+        c.y(my + 96.0),
+        c.s(22.0),
+        Weight::Bold,
+        pal.accent_ink,
+    );
+
+    let card_y = my + 140.0;
+    let card_h = mh - 236.0;
+    shapes.panel(
+        c.rect(mx + 36.0, card_y, mw - 72.0, card_h),
+        state.config.corners,
+        c.s(16.0),
+        pal.ground,
+        Some((pal.edge, c.px(1.5))),
+    );
+
+    let mut ty = card_y + 20.0;
+    let wrap_w = c.s(mw - 120.0);
+    let lines = i18n::setup_guide_lines(lang, connect_error);
+    for (idx, para) in lines.iter().enumerate() {
+        let is_step = (2..=4).contains(&idx);
+        let is_err = idx >= 6;
+        let sz = if is_step { 23.0 } else { 21.0 };
+        let col = if is_err {
+            pal.warning
+        } else if is_step {
+            pal.text
+        } else {
+            pal.text_soft
+        };
+        let wt = if is_step || idx == 1 {
+            Weight::Bold
+        } else {
+            Weight::Regular
+        };
+        for line in fonts.wrap_lines(para, wrap_w, c.s(sz), wt) {
+            if ty + sz > card_y + card_h - 14.0 {
+                break;
+            }
+            fonts.draw(&line, c.x(mx + 58.0), c.y(ty), c.s(sz), wt, col);
+            ty += sz + 7.0;
+        }
+        ty += if is_step { 4.0 } else { 8.0 };
+    }
+
+    let (a_g, b_g) = if state.profile.swap_ab {
+        ("B", "A")
+    } else {
+        ("A", "B")
+    };
+    let btn_y = my + mh - 76.0;
+    let btn_h = 48.0;
+
+    // Left secondary button: Return cleanly to built-in Launcher
+    let back_txt = format!(
+        "({b_g})  {}",
+        pick(lang, "Return to Launcher", "返回系统主屏")
+    );
+    let back_w = (fonts.measure(&back_txt, c.s(22.0), Weight::Bold) / c.scale + 44.0).max(220.0);
+    let back_rect = c.rect(mx + 36.0, btn_y, back_w, btn_h);
+    shapes.panel(
+        back_rect,
+        state.config.corners,
+        c.s(24.0),
+        pal.raised,
+        Some((pal.edge, c.px(2.0))),
+    );
+    fonts.draw_centered(
+        &back_txt,
+        back_rect.x + back_rect.width * 0.5,
+        back_rect.y + c.s(12.0),
+        c.s(22.0),
+        Weight::Bold,
+        pal.text,
+    );
+
+    // Right primary CTA: Try Interactive Demo right here
+    let demo_txt = format!(
+        "({a_g})  {}",
+        pick(lang, "Try Interactive Demo", "体验演示模式")
+    );
+    let demo_w = (fonts.measure(&demo_txt, c.s(22.0), Weight::Bold) / c.scale + 48.0).max(248.0);
+    let demo_rect = c.rect(mx + mw - 36.0 - demo_w, btn_y, demo_w, btn_h);
+    shapes.panel(demo_rect, state.config.corners, c.s(24.0), pal.accent, None);
+    fonts.draw_centered(
+        &demo_txt,
+        demo_rect.x + demo_rect.width * 0.5,
+        demo_rect.y + c.s(12.0),
+        c.s(22.0),
+        Weight::Bold,
+        pal.on_accent,
+    );
+}
 
 #[allow(clippy::too_many_arguments)]
 fn draw_menu_modal(
@@ -2058,26 +2215,22 @@ fn draw_menu_modal(
     host: &HostClient,
     audio: &AudioEngine,
     fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
 ) {
     let lang = state.lang();
-    unsafe {
-        rl::DrawRectangle(
-            0,
-            0,
-            c.screen_w as i32,
-            c.screen_h as i32,
-            pal.scrim_menu.into(),
-        );
-    }
-
     let mw = (c.w - 144.0).min(860.0);
     let mh = (c.h - 144.0).min(596.0);
     let mx = (c.w - mw) * 0.5;
     let my = (c.h - mh) * 0.5;
     let panel = c.rect(mx, my, mw, mh);
 
-    draw_soft_shadow(panel, state.config.corners, c.s(22.0), c.s(14.0), pal.dark);
-    draw_panel(
+    let modal_r = match state.config.corners {
+        Corners::Square => 0.0,
+        Corners::Rounded => c.s(24.0),
+    };
+    shapes.scrim_around(c.screen_w, c.screen_h, panel, modal_r, pal.scrim_menu);
+    shapes.soft_shadow(panel, state.config.corners, c.s(22.0), c.s(14.0), pal.dark);
+    shapes.panel(
         panel,
         state.config.corners,
         c.s(22.0),
@@ -2087,7 +2240,7 @@ fn draw_menu_modal(
 
     // Tab bar with L1 / R1 pill glyphs
     let tab_y = my + 24.0;
-    draw_pill(
+    shapes.pill(
         c.rect(mx + 24.0, tab_y + 4.0, 44.0, 28.0),
         pal.raised,
         Some((pal.edge, c.px(1.5))),
@@ -2100,7 +2253,7 @@ fn draw_menu_modal(
         Weight::Bold,
         pal.text_soft,
     );
-    draw_pill(
+    shapes.pill(
         c.rect(mx + mw - 68.0, tab_y + 4.0, 44.0, 28.0),
         pal.raised,
         Some((pal.edge, c.px(1.5))),
@@ -2133,7 +2286,7 @@ fn draw_menu_modal(
             if active { pal.text } else { pal.text_dim },
         );
         if active {
-            draw_pill(
+            shapes.pill(
                 c.rect(tcx - 32.0, tab_y + 38.0, 64.0, 6.0),
                 pal.accent_ink,
                 None,
@@ -2142,12 +2295,7 @@ fn draw_menu_modal(
     }
 
     // Divider line
-    unsafe {
-        rl::DrawRectangleRec(
-            c.rect(mx + 24.0, tab_y + 52.0, mw - 48.0, 2.0),
-            pal.edge.into(),
-        );
-    }
+    shapes.rect(c.rect(mx + 24.0, tab_y + 52.0, mw - 48.0, 2.0), pal.edge);
 
     // Rows
     let rows = state.menu_rows(tab, host, audio);
@@ -2168,7 +2316,7 @@ fn draw_menu_modal(
             } else {
                 pal.accent
             };
-            draw_panel(rrect, state.config.corners, c.s(14.0), fill, None);
+            shapes.panel(rrect, state.config.corners, c.s(14.0), fill, None);
         }
         let fg = if selected {
             if item.destructive {
@@ -2226,6 +2374,7 @@ fn draw_menu_modal(
         c,
         pal,
         fonts,
+        shapes,
         hx,
         mfy,
         b_g,
@@ -2237,6 +2386,7 @@ fn draw_menu_modal(
         c,
         pal,
         fonts,
+        shapes,
         hx,
         mfy,
         a_g,
@@ -2248,6 +2398,7 @@ fn draw_menu_modal(
         c,
         pal,
         fonts,
+        shapes,
         hx,
         mfy,
         "< >",
@@ -2264,26 +2415,22 @@ fn draw_theme_editor_modal(
     row: usize,
     state: &AppState,
     fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
 ) {
     let lang = state.lang();
-    unsafe {
-        rl::DrawRectangle(
-            0,
-            0,
-            c.screen_w as i32,
-            c.screen_h as i32,
-            pal.scrim_menu.into(),
-        );
-    }
-
     let mw = (c.w - 112.0).min(900.0);
     let mh = (c.h - 92.0).min(660.0);
     let mx = (c.w - mw) * 0.5;
     let my = (c.h - mh) * 0.5;
     let panel = c.rect(mx, my, mw, mh);
 
-    draw_soft_shadow(panel, state.config.corners, c.s(22.0), c.s(14.0), pal.dark);
-    draw_panel(
+    let modal_r = match state.config.corners {
+        Corners::Square => 0.0,
+        Corners::Rounded => c.s(24.0),
+    };
+    shapes.scrim_around(c.screen_w, c.screen_h, panel, modal_r, pal.scrim_menu);
+    shapes.soft_shadow(panel, state.config.corners, c.s(22.0), c.s(14.0), pal.dark);
+    shapes.panel(
         panel,
         state.config.corners,
         c.s(22.0),
@@ -2300,7 +2447,7 @@ fn draw_theme_editor_modal(
         pal.text,
     );
 
-    // Side-by-side Live Light & Dark miniature previews!
+    // Side-by-side Live Light & Dark miniature previews
     let prev_y = my + 68.0;
     let prev_gap = 24.0;
     let prev_w = (mw - 64.0 - prev_gap) * 0.5;
@@ -2328,6 +2475,7 @@ fn draw_theme_editor_modal(
         state.config.highlight,
         pick(lang, "Light · Warm", "浅色预览"),
         fonts,
+        shapes,
     );
     draw_mini_preview(
         c,
@@ -2340,6 +2488,7 @@ fn draw_theme_editor_modal(
         state.config.highlight,
         pick(lang, "Dark · Night", "深色预览"),
         fonts,
+        shapes,
     );
 
     // 6 Theme option rows below previews
@@ -2350,7 +2499,7 @@ fn draw_theme_editor_modal(
         let ry = list_y + i as f32 * row_h;
         let rrect = c.rect(mx + 24.0, ry, mw - 48.0, row_h - 6.0);
         if selected {
-            draw_panel(rrect, state.config.corners, c.s(13.0), pal.accent, None);
+            shapes.panel(rrect, state.config.corners, c.s(13.0), pal.accent, None);
         }
         let (lbl, val) = theme_row_label_value(kind, &state.config, lang);
         let fg = if selected {
@@ -2372,11 +2521,10 @@ fn draw_theme_editor_modal(
             fg,
         );
 
-        // Draw live color swatch beside Accent / Tone values
         let mut right_edge = mx + mw - 42.0;
         if kind == ThemeRowKind::Accent {
             let sw_rect = c.rect(right_edge - 24.0, ry + 11.0, 24.0, 24.0);
-            draw_pill(
+            shapes.pill(
                 sw_rect,
                 state.config.accent.fill(),
                 Some((pal.ink, c.px(1.5))),
@@ -2400,6 +2548,7 @@ fn draw_theme_editor_modal(
         c,
         pal,
         fonts,
+        shapes,
         hx,
         mfy,
         b_g,
@@ -2411,6 +2560,7 @@ fn draw_theme_editor_modal(
         c,
         pal,
         fonts,
+        shapes,
         hx,
         mfy,
         "< >",
@@ -2432,9 +2582,10 @@ fn draw_mini_preview(
     highlight: HighlightStyle,
     caption: &str,
     fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
 ) {
     let frame = c.rect(ux, uy, uw, uh);
-    draw_panel(
+    shapes.panel(
         frame,
         corners,
         c.s(14.0),
@@ -2442,7 +2593,6 @@ fn draw_mini_preview(
         Some((p.edge, c.px(2.0))),
     );
 
-    // Mini status bar
     fonts.draw(
         "10:08",
         c.x(ux + 16.0),
@@ -2460,7 +2610,6 @@ fn draw_mini_preview(
         p.text_dim,
     );
 
-    // Three miniature cover cards showing current highlight style
     let card_w = 72.0;
     let card_h = 84.0;
     let gap = 16.0;
@@ -2485,7 +2634,7 @@ fn draw_mini_preview(
             } - boost * 0.5;
         let r = c.rect(cx, y, card_w + boost, card_h + boost);
         if focus && highlight == HighlightStyle::Border {
-            draw_panel(
+            shapes.panel(
                 c.rect(
                     cx - 5.0,
                     y - 5.0,
@@ -2499,9 +2648,9 @@ fn draw_mini_preview(
             );
         }
         if focus && highlight == HighlightStyle::Lift {
-            draw_soft_shadow(r, corners, c.s(9.0), c.s(8.0), p.dark);
+            shapes.soft_shadow(r, corners, c.s(9.0), c.s(8.0), p.dark);
         }
-        draw_panel(
+        shapes.panel(
             r,
             corners,
             c.s(9.0),
@@ -2509,7 +2658,7 @@ fn draw_mini_preview(
             Some((p.hairline, c.px(1.0))),
         );
         if focus && highlight == HighlightStyle::Bar {
-            draw_pill(
+            shapes.pill(
                 c.rect(
                     cx + (card_w + boost) * 0.5 - 16.0,
                     y + card_h + boost + 6.0,
@@ -2522,9 +2671,8 @@ fn draw_mini_preview(
         }
     }
 
-    // Mini accent pill row at bottom of preview
     let pill = c.rect(ux + 16.0, uy + uh - 36.0, uw - 32.0, 24.0);
-    draw_panel(pill, corners, c.s(8.0), p.accent, None);
+    shapes.panel(pill, corners, c.s(8.0), p.accent, None);
     fonts.draw(
         "Focused Selection",
         c.x(ux + 28.0),
@@ -2551,29 +2699,26 @@ fn draw_app_details_modal(
     let lang = ctx.state.lang();
     let zh = lang.is_zh();
 
-    unsafe {
-        rl::DrawRectangle(
-            0,
-            0,
-            c.screen_w as i32,
-            c.screen_h as i32,
-            pal.scrim_menu.into(),
-        );
-    }
-
-    let mw = 780.0;
+    let mw = (c.w - 140.0).min(780.0);
     let mh = 456.0;
     let mx = (c.w - mw) * 0.5;
     let my = (c.h - mh) * 0.5;
     let panel = c.rect(mx, my, mw, mh);
-    draw_soft_shadow(
+
+    let modal_r = match ctx.state.config.corners {
+        Corners::Square => 0.0,
+        Corners::Rounded => c.s(22.0),
+    };
+    ctx.shapes
+        .scrim_around(c.screen_w, c.screen_h, panel, modal_r, pal.scrim_menu);
+    ctx.shapes.soft_shadow(
         panel,
         ctx.state.config.corners,
         c.s(22.0),
         c.s(14.0),
         pal.dark,
     );
-    draw_panel(
+    ctx.shapes.panel(
         panel,
         ctx.state.config.corners,
         c.s(22.0),
@@ -2581,7 +2726,6 @@ fn draw_app_details_modal(
         Some((pal.edge, c.px(2.5))),
     );
 
-    // Left cover
     let cover_rect = c.rect(mx + 32.0, my + 32.0, 224.0, 260.0);
     draw_cover_card(
         c,
@@ -2596,10 +2740,10 @@ fn draw_app_details_modal(
         1.0,
         ctx.fonts,
         ctx.sprites,
+        ctx.shapes,
         zh,
     );
 
-    // Right metadata + actions
     let rx = mx + 284.0;
     let rw = mw - 316.0;
     ctx.fonts.draw_marquee(
@@ -2642,7 +2786,7 @@ fn draw_app_details_modal(
         let sel = i == row;
         let ry = ay0 + i as f32 * rh;
         if sel {
-            draw_panel(
+            ctx.shapes.panel(
                 c.rect(rx, ry, rw, rh - 6.0),
                 ctx.state.config.corners,
                 c.s(12.0),
@@ -2660,12 +2804,12 @@ fn draw_app_details_modal(
         );
     }
 
-    // Bottom hint
     let b_g = if ctx.state.profile.swap_ab { "A" } else { "B" };
     draw_key_hint(
         c,
         pal,
         ctx.fonts,
+        ctx.shapes,
         mx + 32.0,
         my + mh - 46.0,
         b_g,
@@ -2675,26 +2819,27 @@ fn draw_app_details_modal(
     );
 }
 
-fn draw_welcome_modal(c: &Canvas, pal: &Palette, state: &AppState, fonts: &FontBank) {
+fn draw_welcome_modal(
+    c: &Canvas,
+    pal: &Palette,
+    state: &AppState,
+    fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
+) {
     let lang = state.lang();
-    unsafe {
-        rl::DrawRectangle(
-            0,
-            0,
-            c.screen_w as i32,
-            c.screen_h as i32,
-            pal.scrim_menu.into(),
-        );
-    }
-
     let mw = (c.w - 120.0).min(880.0);
     let mh = (c.h - 116.0).min(610.0);
     let mx = (c.w - mw) * 0.5;
     let my = (c.h - mh) * 0.5;
     let panel = c.rect(mx, my, mw, mh);
 
-    draw_soft_shadow(panel, state.config.corners, c.s(24.0), c.s(16.0), pal.dark);
-    draw_panel(
+    let modal_r = match state.config.corners {
+        Corners::Square => 0.0,
+        Corners::Rounded => c.s(24.0),
+    };
+    shapes.scrim_around(c.screen_w, c.screen_h, panel, modal_r, pal.scrim_menu);
+    shapes.soft_shadow(panel, state.config.corners, c.s(24.0), c.s(16.0), pal.dark);
+    shapes.panel(
         panel,
         state.config.corners,
         c.s(24.0),
@@ -2702,8 +2847,7 @@ fn draw_welcome_modal(c: &Canvas, pal: &Palette, state: &AppState, fonts: &FontB
         Some((pal.edge, c.px(2.5))),
     );
 
-    // Top lime pill accent badge
-    draw_pill(
+    shapes.pill(
         c.rect(mx + 36.0, my + 30.0, 68.0, 8.0),
         pal.accent_ink,
         None,
@@ -2729,10 +2873,9 @@ fn draw_welcome_modal(c: &Canvas, pal: &Palette, state: &AppState, fonts: &FontB
         pal.accent_ink,
     );
 
-    // Highlighted upstream credit box (`https://zyperos.com` + `github.com/tarikbc/ZyperOS`)
     let card_y = my + 144.0;
-    let card_h = 342.0;
-    draw_panel(
+    let card_h = mh - 246.0;
+    shapes.panel(
         c.rect(mx + 36.0, card_y, mw - 72.0, card_h),
         state.config.corners,
         c.s(16.0),
@@ -2755,20 +2898,21 @@ fn draw_welcome_modal(c: &Canvas, pal: &Palette, state: &AppState, fonts: &FontB
         } else {
             Weight::Regular
         };
-        let wrapped = fonts.wrap_lines(para, wrap_w, c.s(sz), wt);
-        for line in wrapped {
+        for line in fonts.wrap_lines(para, wrap_w, c.s(sz), wt) {
+            if ty + sz > card_y + card_h - 10.0 {
+                break;
+            }
             fonts.draw(&line, c.x(mx + 58.0), c.y(ty), c.s(sz), wt, col);
             ty += sz + 7.0;
         }
         ty += if is_link { 4.0 } else { 10.0 };
     }
 
-    // Bottom CTA button
     let a_g = if state.profile.swap_ab { "B" } else { "A" };
     let cta_lbl = pick(lang, "Get Started", "开始使用");
     let cta_w = 240.0;
     let cta_rect = c.rect(mx + mw - 36.0 - cta_w, my + mh - 76.0, cta_w, 48.0);
-    draw_panel(cta_rect, state.config.corners, c.s(24.0), pal.accent, None);
+    shapes.panel(cta_rect, state.config.corners, c.s(24.0), pal.accent, None);
     fonts.draw_centered(
         &format!("({a_g})  {cta_lbl}"),
         cta_rect.x + cta_rect.width * 0.5,
@@ -2792,21 +2936,18 @@ fn draw_welcome_modal(c: &Canvas, pal: &Palette, state: &AppState, fonts: &FontB
     );
 }
 
-fn draw_licenses_modal(c: &Canvas, pal: &Palette, page: usize, state: &AppState, fonts: &FontBank) {
+fn draw_licenses_modal(
+    c: &Canvas,
+    pal: &Palette,
+    page: usize,
+    state: &AppState,
+    fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
+) {
     let lang = state.lang();
     let pages = i18n::license_pages(lang);
     let page = page.min(pages.len().saturating_sub(1));
     let (heading, lines) = &pages[page];
-
-    unsafe {
-        rl::DrawRectangle(
-            0,
-            0,
-            c.screen_w as i32,
-            c.screen_h as i32,
-            pal.scrim_menu.into(),
-        );
-    }
 
     let mw = (c.w - 112.0).min(890.0);
     let mh = (c.h - 104.0).min(636.0);
@@ -2814,8 +2955,13 @@ fn draw_licenses_modal(c: &Canvas, pal: &Palette, page: usize, state: &AppState,
     let my = (c.h - mh) * 0.5;
     let panel = c.rect(mx, my, mw, mh);
 
-    draw_soft_shadow(panel, state.config.corners, c.s(22.0), c.s(14.0), pal.dark);
-    draw_panel(
+    let modal_r = match state.config.corners {
+        Corners::Square => 0.0,
+        Corners::Rounded => c.s(24.0),
+    };
+    shapes.scrim_around(c.screen_w, c.screen_h, panel, modal_r, pal.scrim_menu);
+    shapes.soft_shadow(panel, state.config.corners, c.s(22.0), c.s(14.0), pal.dark);
+    shapes.panel(
         panel,
         state.config.corners,
         c.s(22.0),
@@ -2839,12 +2985,7 @@ fn draw_licenses_modal(c: &Canvas, pal: &Palette, page: usize, state: &AppState,
         Weight::Regular,
         pal.text_dim,
     );
-    unsafe {
-        rl::DrawRectangleRec(
-            c.rect(mx + 24.0, my + 72.0, mw - 48.0, 2.0),
-            pal.edge.into(),
-        );
-    }
+    shapes.rect(c.rect(mx + 24.0, my + 72.0, mw - 48.0, 2.0), pal.edge);
 
     let mut ty = my + 90.0;
     let wrap_w = c.s(mw - 72.0);
@@ -2865,6 +3006,9 @@ fn draw_licenses_modal(c: &Canvas, pal: &Palette, page: usize, state: &AppState,
             Weight::Regular
         };
         for wline in fonts.wrap_lines(para, wrap_w, c.s(21.0), wt) {
+            if ty + 24.0 > my + mh - 64.0 {
+                break;
+            }
             fonts.draw(&wline, c.x(mx + 36.0), c.y(ty), c.s(21.0), wt, col);
             ty += 28.0;
         }
@@ -2876,6 +3020,7 @@ fn draw_licenses_modal(c: &Canvas, pal: &Palette, page: usize, state: &AppState,
         c,
         pal,
         fonts,
+        shapes,
         hx,
         my + mh - 48.0,
         b_g,
@@ -2887,6 +3032,7 @@ fn draw_licenses_modal(c: &Canvas, pal: &Palette, page: usize, state: &AppState,
         c,
         pal,
         fonts,
+        shapes,
         hx,
         my + mh - 48.0,
         "L1 / R1",
@@ -2903,6 +3049,7 @@ fn draw_toast(
     is_warning: bool,
     corners: Corners,
     fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
 ) {
     let sz = c.s(22.0);
     let tw_u = (fonts.measure(text, sz, Weight::Bold) / c.scale).min(c.w - 160.0);
@@ -2911,8 +3058,8 @@ fn draw_toast(
     let px = (c.w - pw) * 0.5;
     let py = 66.0;
     let rect = c.rect(px, py, pw, ph);
-    draw_soft_shadow(rect, corners, c.s(21.0), c.s(8.0), pal.dark);
-    draw_panel(
+    shapes.soft_shadow(rect, corners, c.s(21.0), c.s(8.0), pal.dark);
+    shapes.panel(
         rect,
         corners,
         c.s(21.0),

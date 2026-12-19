@@ -297,10 +297,24 @@ pub enum HostClient {
     Demo(DemoHost),
 }
 
+/// Outcome of connecting to Gizlet OS's host proxy at graphical startup.
+pub enum StartupHost {
+    /// Connected to `GIZLET_HOST_SOCK` (`launcher`, `preview`, or `app` mode).
+    Live(HostClient),
+    /// Explicit `--demo` or `--capture` desktop showcase.
+    Demo(HostClient),
+    /// Launched on Gizlet OS (or desktop) without `GIZLET_HOST_SOCK` or after a socket error.
+    /// Opens the graphical Setup Guide instead of exiting silently before `InitWindow`.
+    NeedsSetup {
+        client: HostClient,
+        connect_error: Option<String>,
+    },
+}
+
 impl HostClient {
     pub fn connect_or_demo(force_demo: bool) -> Result<Self, Box<dyn std::error::Error>> {
         if force_demo {
-            return Ok(Self::Demo(DemoHost::new()));
+            return Ok(Self::Demo(DemoHost::new(None)));
         }
         match Host::from_env() {
             Some(Ok(h)) => Ok(Self::Live(h)),
@@ -310,6 +324,29 @@ impl HostClient {
                     .into(),
             ),
         }
+    }
+
+    /// Connects to `GIZLET_HOST_SOCK` when available, or returns `StartupHost::NeedsSetup`
+    /// with a safe local demo host so the launcher NEVER exits silently before opening a window.
+    pub fn connect_or_setup(force_demo: bool, lang_override: Option<&str>) -> StartupHost {
+        if force_demo {
+            return StartupHost::Demo(Self::Demo(DemoHost::new(lang_override)));
+        }
+        match Host::from_env() {
+            Some(Ok(h)) => StartupHost::Live(Self::Live(h)),
+            Some(Err(e)) => StartupHost::NeedsSetup {
+                client: Self::Demo(DemoHost::new(lang_override)),
+                connect_error: Some(e.to_string()),
+            },
+            None => StartupHost::NeedsSetup {
+                client: Self::Demo(DemoHost::new(lang_override)),
+                connect_error: None,
+            },
+        }
+    }
+
+    pub fn is_demo(&self) -> bool {
+        matches!(self, Self::Demo(_))
     }
 
     pub fn hello(&self) -> &Value {
@@ -496,7 +533,13 @@ pub struct DemoHost {
 }
 
 impl DemoHost {
-    pub fn new() -> Self {
+    pub fn new(lang_override: Option<&str>) -> Self {
+        let lang = lang_override
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| std::env::var("GIZLET_LANG").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| "en".into());
+        let swap_ab = std::env::var("GIZLET_SWAP_AB").as_deref() == Ok("1");
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(1_797_400_000, |d| d.as_secs());
@@ -609,7 +652,7 @@ impl DemoHost {
             app(
                 "io.gizlet.gba.minish",
                 "Emerald Quest",
-                "翡翠物语",
+                "碧玉物语",
                 "game",
                 "gba",
                 "#4c5ec4",
@@ -697,7 +740,7 @@ impl DemoHost {
             app(
                 "io.gizlet.dc.skies",
                 "Azure Skies",
-                "蔚蓝苍穹",
+                "蔚蓝长空",
                 "game",
                 "dc",
                 "#d66b28",
@@ -759,9 +802,9 @@ impl DemoHost {
             "profile": {
                 "id": "default",
                 "name": "Player",
-                "language": "en",
+                "language": lang,
                 "theme": "light",
-                "swap_ab": false,
+                "swap_ab": swap_ab,
                 "clock_24h": true,
                 "battery_percent": true,
                 "ui_sounds": true
@@ -831,7 +874,7 @@ impl DemoHost {
 
 impl Default for DemoHost {
     fn default() -> Self {
-        Self::new()
+        Self::new(None)
     }
 }
 

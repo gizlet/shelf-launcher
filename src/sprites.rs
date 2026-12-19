@@ -10,6 +10,7 @@
 use crate::design::Rgba;
 use raylib_sys as rl;
 use serde::Deserialize;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -168,6 +169,7 @@ pub struct SpriteBank {
     stills: HashMap<String, rl::Texture2D>,
     active: Option<ActiveAnim>,
     app_icons: HashMap<String, Option<rl::Texture2D>>,
+    frame_quads: Cell<u32>,
 }
 
 impl SpriteBank {
@@ -183,7 +185,21 @@ impl SpriteBank {
             stills: HashMap::new(),
             active: None,
             app_icons: HashMap::new(),
+            frame_quads: Cell::new(0),
         }
+    }
+
+    pub fn reset_frame_stats(&self) {
+        self.frame_quads.set(0);
+    }
+
+    pub fn frame_sprite_quads(&self) -> u32 {
+        self.frame_quads.get()
+    }
+
+    pub fn record_quad(&self) {
+        self.frame_quads
+            .set(self.frame_quads.get().saturating_add(1));
     }
 
     /// Ensures the focused shelf's animated sprite is loaded and advances its timeline.
@@ -215,6 +231,7 @@ impl SpriteBank {
                 width: anim.texture.width as f32,
                 height: anim.texture.height as f32,
             };
+            self.record_quad();
             unsafe {
                 rl::DrawTexturePro(
                     anim.texture,
@@ -256,6 +273,7 @@ impl SpriteBank {
                 width: t.width as f32,
                 height: t.height as f32,
             };
+            self.record_quad();
             unsafe {
                 rl::DrawTexturePro(
                     t,

@@ -4,9 +4,9 @@
     pack.py ROOT STAGE DIST
 
 ROOT holds gizlet.toml; STAGE holds the files to ship (bin/..., assets/..., licenses/...).
-Writes manifest.json from gizlet.toml and its matching [[packages]] entry, copying
-permissions and metadata faithfully, plus CHECKSUMS (SHA-256 of every other file).
-Requires Python 3.11+ (tomllib).
+Copies gizlet.toml's `icon` into the package root as `icon.png`, writes manifest.json
+with `"icon": "icon.png"`, `permissions`, and device-facing metadata, plus CHECKSUMS
+(SHA-256 of every other file). Requires Python 3.11+ (tomllib).
 """
 
 import hashlib
@@ -48,6 +48,7 @@ def main(root: Path, stage: Path, dist: Path) -> Path:
     if needs_schema3:
         manifest["kind"] = spec.get("kind", "app")
     manifest.update({key: spec[key] for key in COPIED if spec.get(key)})
+
     if not (stage / package["entry"]).is_file():
         sys.exit(f"pack.py: {package['entry']} is not in {stage}")
 
@@ -57,6 +58,18 @@ def main(root: Path, stage: Path, dist: Path) -> Path:
         if path.is_file()
     }
     data = {name: path.read_bytes() for name, path in files.items()}
+
+    # Copy gizlet.toml's icon into the package root so Gizlet OS renders it on the Launcher.
+    icon_rel = spec.get("icon")
+    if icon_rel:
+        icon_src = root / icon_rel
+        if not icon_src.is_file():
+            sys.exit(f"pack.py: icon {icon_rel} not found under {root}")
+        icon_dest = f"icon{icon_src.suffix.lower() or '.png'}"
+        manifest["icon"] = icon_dest
+        data[icon_dest] = icon_src.read_bytes()
+        files.pop(icon_dest, None)
+
     data["manifest.json"] = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     checksums = "".join(
         f"{hashlib.sha256(body).hexdigest()}  {name}\n"
@@ -66,8 +79,9 @@ def main(root: Path, stage: Path, dist: Path) -> Path:
 
     dist.mkdir(parents=True, exist_ok=True)
     out = dist / f"{spec['id']}-{spec['version']}-{package['target']}-{package['tier']}.gzl"
+    payload_names = sorted(name for name in data if name not in ("manifest.json", "CHECKSUMS"))
     with zipfile.ZipFile(out, "w") as archive:
-        for name in ["manifest.json", "CHECKSUMS", *sorted(files)]:
+        for name in ["manifest.json", "CHECKSUMS", *payload_names]:
             info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
             info.create_system = 3
             executable = name in files and os.access(files[name], os.X_OK)

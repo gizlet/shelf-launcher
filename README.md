@@ -1,6 +1,24 @@
 # Shelf Launcher · 书架启动器
 
+<p align="center">
+  <img src="store/cover.png" alt="Shelf Launcher Cover" width="760" />
+</p>
+
+<p align="center">
+  <img src="store/icon.png" alt="Shelf Launcher Icon" width="96" />
+</p>
+
 A complete, daily-drivable custom home screen launcher for **Gizlet OS (v0.19.0+)** built in Rust and raylib, bringing a calm pixel-art console shelf experience to Gizlet handhelds.
+
+## Screenshots
+
+| Spotlight (Light) | Spotlight (Dark) | Adaptive Home Grid |
+| :---: | :---: | :---: |
+| ![Spotlight Light](store/screenshots/01-spotlight-light.png) | ![Spotlight Dark](store/screenshots/02-spotlight-dark.png) | ![Home Grid](store/screenshots/03-home-grid.png) |
+
+| Shelf Covers | Split List (Dark) | Live Dual Theme Editor | Welcome & Attribution |
+| :---: | :---: | :---: | :---: |
+| ![Shelf Covers](store/screenshots/04-shelf-covers.png) | ![Shelf List](store/screenshots/05-shelf-list.png) | ![Theme Editor](store/screenshots/06-theme-preview.png) | ![Welcome](store/screenshots/07-about-zyperos.png) |
 
 Its design system, animated 256×256 console art, synthesized UI sounds, and CC0 8-bit menu music are derived from [**ZyperOS**](https://zyperos.com/) ([`github.com/tarikbc/ZyperOS`](https://github.com/tarikbc/ZyperOS), Copyright © 2026 Tarik Caramanico, **GNU GPL-3.0-only**). Shelf Launcher is an **independent Gizlet OS launcher** and is not affiliated with or endorsed by ZyperOS; all ZyperOS trademarks, logos, wordmarks, and the Zyper mascot artwork are excluded in strict compliance with ZyperOS's `TRADEMARK.md`.
 
@@ -24,7 +42,11 @@ Its design system, animated 256×256 console art, synthesized UI sounds, and CC0
   - **Wood / Glass / Bubble / Off** synthesized UI sounds and **6 CC0 8-bit menu tracks** that automatically yield on `/run/gizlet/app.sock` (`other-audio on/off`).
 - **Built-in Upstream Welcome & Licenses Viewer:**
   - Introduces Shelf Launcher and credits **ZyperOS** (`https://zyperos.com`, `https://github.com/tarikbc/ZyperOS`) on first launch and anytime under **Menu → About**.
-- **Bilingual UI:** Full **English** and **Simplified Chinese (`zh-CN`)** support using bundled Lexend + Noto Sans SC (SIL OFL 1.1) with `GIZLET_FONT_DIR` fallback.
+- **Bilingual UI & Shared Fonts:** Full **English** and **Simplified Chinese (`zh-CN`)** support pairing Lexend (`menu.ttf` / `title.ttf`) with Gizlet OS's `GIZLET_FONT_DIR` (`GizletSans-Regular.ttf` / `GizletSans-Bold.ttf`) and bundled Noto Sans SC (SIL OFL 1.1) fallback.
+- **Screen Adaptation & RK3326 60 FPS Tuning:**
+  - Opens at the handheld's native KMS/DRM resolution (`InitWindow(0, 0)`) and adapts smoothly across 640×480 (R36S), 720×720 (R36S Plus), 1024×768 (R36MAX2), and widescreen desktop windows.
+  - Uses a single-texture 256×128 RGBA8 `ShapeAtlas` (`RL_QUADS`), zero per-card scissor flushes, opaque modal occlusion culling, and zero-allocation text draw/measure paths to keep every screen well under Mali-G31's 3,500-vertex 60 FPS redline (`SHELF_PROFILE=1` prints live telemetry).
+- **Graceful First-Run Setup Guide:** If launched directly from the built-in Launcher before permissions or home-launcher mode are enabled (`GIZLET_HOST_SOCK` unset), opens an interactive Setup Guide with clear 3-step instructions, `(A)` Interactive Demo Mode, and `(B)` clean return.
 
 ## Why Gizlet OS Only (No Web Package)
 
@@ -91,6 +113,7 @@ GIZLET_RAYLIB_LIB=/path/to/runtime-lib ./scripts/dev.sh package
 | `src/shelves.rs` | Dynamic platform/virtual shelf builder, sorting, `return_context` focus restore |
 | `src/config.rs` | Atomic `state.json` persistence in `GIZLET_SAVE_DIR` |
 | `src/audio.rs` | `/run/gizlet/app.sock` `other-audio` listener, Wood/Glass/Bubble SFX, CC0 BGM |
+| `src/shapes.rs` | Single-texture 256×128 `ShapeAtlas` (`RL_QUADS`) & per-frame 2D vertex/scissor telemetry |
 | `src/sprites.rs` | ZyperOS 256×256 base+patch animated sprite-sheet compositor |
 | `src/fonts.rs` | Dual Lexend + Noto Sans SC dynamic glyph atlas & marquee text renderer |
 | `src/state.rs` | Input repeat controller, state machine, menu & host action dispatch |

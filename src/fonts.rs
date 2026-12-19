@@ -1,13 +1,17 @@
-//! Dual-font renderer pairing ZyperOS's Lexend (Latin) with Noto Sans SC (CJK)
-//! and Gizlet OS's `GIZLET_FONT_DIR` fallback. Dynamically expands glyph atlases
-//! before each frame so every user app title renders cleanly with zero tofu.
+//! Dual-font renderer pairing ZyperOS's Lexend (Latin) with Gizlet OS's
+//! `GIZLET_FONT_DIR` (`GizletSans-Regular.ttf` / `GizletSans-Bold.ttf`) and
+//! bundled Noto Sans SC (SIL OFL 1.1) fallback.
+//!
+//! Zero-allocation hot path for `measure` and `draw` (stack NUL-terminated buffer
+//! + streaming run iterator, per `kb/gizlet/raylib-perf.html` §04.6).
 //!
 //! SPDX-License-Identifier: GPL-3.0-only
 
 use crate::design::Rgba;
 use raylib_sys as rl;
+use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::ffi::CString;
+use std::ffi::{CStr, CString, c_char};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +25,50 @@ struct FontSlot {
     base_size: i32,
     chars: BTreeSet<char>,
     font: Option<rl::Font>,
+}
+
+/// Calls `f` with a NUL-terminated `*const c_char` without heap allocation for strings ≤ 255 bytes.
+#[inline]
+fn with_cstr<R>(text: &str, f: impl FnOnce(*const c_char) -> R) -> R {
+    let bytes = text.as_bytes();
+    if bytes.len() < 256 && !bytes.contains(&0) {
+        let mut stack = [0u8; 256];
+        stack[..bytes.len()].copy_from_slice(bytes);
+        stack[bytes.len()] = 0;
+        f(stack.as_ptr() as *const c_char)
+    } else {
+        let mut heap = Vec::with_capacity(bytes.len() + 1);
+        for &b in bytes {
+            if b != 0 {
+                heap.push(b);
+            }
+        }
+        heap.push(0);
+        let cstr = CStr::from_bytes_with_nul(&heap).unwrap_or(c"");
+        f(cstr.as_ptr())
+    }
+}
+
+/// Streams contiguous Latin vs CJK runs without allocating a `Vec`.
+#[inline]
+fn for_each_run(text: &str, mut f: impl FnMut(bool, &str)) {
+    let mut start = 0;
+    let mut cur_latin: Option<bool> = None;
+    for (idx, ch) in text.char_indices() {
+        let lat = is_latin_face(ch);
+        match cur_latin {
+            None => cur_latin = Some(lat),
+            Some(prev) if prev != lat => {
+                f(prev, &text[start..idx]);
+                start = idx;
+                cur_latin = Some(lat);
+            }
+            _ => {}
+        }
+    }
+    if let Some(prev) = cur_latin {
+        f(prev, &text[start..]);
+    }
 }
 
 impl FontSlot {
@@ -77,27 +125,29 @@ impl FontSlot {
         }
     }
 
+    #[inline]
     fn measure_run(&self, text: &str, size: f32) -> f32 {
-        let Ok(cstr) = CString::new(text.replace('\0', "")) else {
+        if text.is_empty() {
             return 0.0;
-        };
-        unsafe {
-            match self.font {
-                Some(font) => rl::MeasureTextEx(font, cstr.as_ptr(), size, 0.5).x,
-                None => rl::MeasureText(cstr.as_ptr(), size.round() as i32) as f32,
-            }
         }
+        with_cstr(text, |ptr| unsafe {
+            match self.font {
+                Some(font) => rl::MeasureTextEx(font, ptr, size, 0.5).x,
+                None => rl::MeasureText(ptr, size.round() as i32) as f32,
+            }
+        })
     }
 
+    #[inline]
     fn draw_run(&self, text: &str, x: f32, y: f32, size: f32, color: Rgba) {
-        let Ok(cstr) = CString::new(text.replace('\0', "")) else {
+        if text.is_empty() {
             return;
-        };
-        unsafe {
+        }
+        with_cstr(text, |ptr| unsafe {
             match self.font {
                 Some(font) => rl::DrawTextEx(
                     font,
-                    cstr.as_ptr(),
+                    ptr,
                     rl::Vector2 {
                         x: x.round(),
                         y: y.round(),
@@ -107,14 +157,14 @@ impl FontSlot {
                     color.into(),
                 ),
                 None => rl::DrawText(
-                    cstr.as_ptr(),
+                    ptr,
                     x.round() as i32,
                     y.round() as i32,
                     size.round() as i32,
                     color.into(),
                 ),
             }
-        }
+        });
     }
 
     fn unload(&mut self) {
@@ -131,32 +181,63 @@ pub struct FontBank {
     cjk_bold: FontSlot,
     dirty_latin: bool,
     dirty_cjk: bool,
+    frame_glyphs: Cell<u32>,
+    frame_scissors: Cell<u32>,
 }
 
 impl FontBank {
     pub fn new(assets_root: &Path) -> Self {
         let fonts_dir = assets_root.join("fonts");
-        let sys_font = system_cjk_fallback();
+        let (sys_reg, sys_bold) = runtime_gizlet_fonts();
 
-        let pick_cjk = |bundled: &str| -> Option<PathBuf> {
+        let pick_latin = |bundled: &str, fallback: &Option<PathBuf>| -> Option<PathBuf> {
             let p = fonts_dir.join(bundled);
             if p.is_file() {
                 Some(p)
             } else {
-                sys_font.clone()
+                fallback.clone()
+            }
+        };
+
+        // Prefer Gizlet OS Runtime 1's `GizletSans-*.ttf` when available for complete CJK +
+        // Unicode coverage of user-installed app titles, falling back to bundled Noto Sans SC.
+        let pick_cjk = |runtime_font: &Option<PathBuf>, bundled: &str| -> Option<PathBuf> {
+            if let Some(rf) = runtime_font {
+                return Some(rf.clone());
+            }
+            let p = fonts_dir.join(bundled);
+            if p.is_file() {
+                Some(p)
+            } else {
+                desktop_cjk_fallback()
             }
         };
 
         let mut bank = Self {
-            latin_reg: FontSlot::new(Some(fonts_dir.join("menu.ttf")), 44),
-            latin_bold: FontSlot::new(Some(fonts_dir.join("title.ttf")), 64),
-            cjk_reg: FontSlot::new(pick_cjk("zh-menu.otf"), 40),
-            cjk_bold: FontSlot::new(pick_cjk("zh-title.otf"), 56),
+            latin_reg: FontSlot::new(pick_latin("menu.ttf", &sys_reg), 40),
+            latin_bold: FontSlot::new(pick_latin("title.ttf", &sys_bold), 56),
+            cjk_reg: FontSlot::new(pick_cjk(&sys_reg, "zh-menu.otf"), 36),
+            cjk_bold: FontSlot::new(pick_cjk(&sys_bold, "zh-title.otf"), 48),
             dirty_latin: true,
             dirty_cjk: true,
+            frame_glyphs: Cell::new(0),
+            frame_scissors: Cell::new(0),
         };
         bank.flush();
         bank
+    }
+
+    pub fn reset_frame_stats(&self) {
+        self.frame_glyphs.set(0);
+        self.frame_scissors.set(0);
+    }
+
+    pub fn frame_glyph_quads(&self) -> u32 {
+        self.frame_glyphs.get()
+    }
+
+    pub fn frame_scissor_calls(&self) -> u32 {
+        self.frame_scissors.get()
     }
 
     pub fn learn(&mut self, text: &str) {
@@ -185,28 +266,7 @@ impl FontBank {
         }
     }
 
-    fn split_runs(text: &str) -> Vec<(bool, &str)> {
-        let mut runs = Vec::new();
-        let mut start = 0;
-        let mut cur_latin: Option<bool> = None;
-        for (idx, ch) in text.char_indices() {
-            let lat = is_latin_face(ch);
-            match cur_latin {
-                None => cur_latin = Some(lat),
-                Some(prev) if prev != lat => {
-                    runs.push((prev, &text[start..idx]));
-                    start = idx;
-                    cur_latin = Some(lat);
-                }
-                _ => {}
-            }
-        }
-        if let Some(prev) = cur_latin {
-            runs.push((prev, &text[start..]));
-        }
-        runs
-    }
-
+    #[inline]
     fn slot(&self, latin: bool, weight: Weight) -> &FontSlot {
         match (latin, weight) {
             (true, Weight::Regular) => &self.latin_reg,
@@ -218,23 +278,27 @@ impl FontBank {
 
     pub fn measure(&self, text: &str, size: f32, weight: Weight) -> f32 {
         let mut total = 0.0;
-        for (lat, run) in Self::split_runs(text) {
+        for_each_run(text, |lat, run| {
             let slot = self.slot(lat, weight);
             let run_size = if lat { size } else { size * 0.96 };
             total += slot.measure_run(run, run_size);
-        }
+        });
         total
     }
 
     pub fn draw(&self, text: &str, x: f32, y: f32, size: f32, weight: Weight, color: Rgba) {
         let mut cx = x;
-        for (lat, run) in Self::split_runs(text) {
+        let mut drawn_glyphs = 0u32;
+        for_each_run(text, |lat, run| {
             let slot = self.slot(lat, weight);
             let run_size = if lat { size } else { size * 0.96 };
             let y_adj = if lat { y } else { y + size * 0.02 };
             slot.draw_run(run, cx, y_adj, run_size, color);
             cx += slot.measure_run(run, run_size);
-        }
+            drawn_glyphs += run.chars().filter(|c| !c.is_whitespace()).count() as u32;
+        });
+        self.frame_glyphs
+            .set(self.frame_glyphs.get().saturating_add(drawn_glyphs));
     }
 
     pub fn draw_centered(
@@ -268,12 +332,14 @@ impl FontBank {
         if self.measure(text, size, weight) <= max_w {
             return text.to_string();
         }
-        let mut out = String::new();
+        let mut out = String::with_capacity(text.len());
+        let mut probe = String::with_capacity(text.len() + 3);
         for ch in text.chars() {
-            let mut next = out.clone();
-            next.push(ch);
-            next.push('…');
-            if self.measure(&next, size, weight) > max_w {
+            probe.clear();
+            probe.push_str(&out);
+            probe.push(ch);
+            probe.push('…');
+            if self.measure(&probe, size, weight) > max_w {
                 break;
             }
             out.push(ch);
@@ -285,7 +351,7 @@ impl FontBank {
     }
 
     /// Draws focused text that smoothly scrolls horizontally if wider than `max_w`
-    /// (ZyperOS Principle #8: nothing is cut off).
+    /// (ZyperOS Principle #8: nothing is cut off). Skips `BeginScissorMode` when text fits.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_marquee(
         &self,
@@ -320,6 +386,8 @@ impl FontBank {
             overflow * (1.0 - back.clamp(0.0, 1.0))
         };
 
+        self.frame_scissors
+            .set(self.frame_scissors.get().saturating_add(1));
         unsafe {
             rl::BeginScissorMode(
                 x.floor() as i32,
@@ -377,6 +445,7 @@ impl Drop for FontBank {
     }
 }
 
+#[inline]
 fn is_latin_face(ch: char) -> bool {
     ch.is_ascii() || matches!(ch, '·' | '—' | '–' | '•' | '…' | '›' | '©' | '×' | '°')
 }
@@ -408,15 +477,23 @@ fn split_wrap_tokens(s: &str) -> Vec<&str> {
     out
 }
 
-fn system_cjk_fallback() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("GIZLET_FONT_DIR") {
-        let p = PathBuf::from(dir).join("GizletSans-Regular.ttf");
-        if p.is_file() {
-            return Some(p);
+/// Checks Gizlet OS Runtime 1's shared font directory (`GIZLET_FONT_DIR`).
+fn runtime_gizlet_fonts() -> (Option<PathBuf>, Option<PathBuf>) {
+    if let Some(dir) = std::env::var_os("GIZLET_FONT_DIR").filter(|d| !d.is_empty()) {
+        let base = PathBuf::from(dir);
+        let reg = base.join("GizletSans-Regular.ttf");
+        let bold = base.join("GizletSans-Bold.ttf");
+        let r = reg.is_file().then_some(reg);
+        let b = bold.is_file().then_some(bold).or_else(|| r.clone());
+        if r.is_some() {
+            return (r, b);
         }
     }
+    (None, None)
+}
+
+fn desktop_cjk_fallback() -> Option<PathBuf> {
     for cand in [
-        "/data/device/runtime/1/share/fonts/GizletSans-Regular.ttf",
         "/System/Library/Fonts/PingFang.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
     ] {
