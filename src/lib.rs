@@ -8,6 +8,7 @@ pub mod design;
 pub mod fonts;
 pub mod host;
 pub mod i18n;
+pub mod pinyin;
 pub mod qr;
 pub mod shapes;
 pub mod shelves;

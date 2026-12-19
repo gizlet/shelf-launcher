@@ -27,6 +27,11 @@ A calm, tactile pixel-art home screen for **Gizlet OS (v0.19.0+)** built with th
   - **Light**, **Dark**, or **Auto** (scheduled day/night hours) with live side-by-side miniature previews.
   - **10 Accent Colors**, **3 Background Tones** per mode, **Rounded / Square** corners, and **4 Focus Highlights** (`Bar`, `Border`, `Lift`, `None`).
   - **3 Synthesized Sound Packs** (`Wood`, `Glass`, `Bubble`, or `Off`), **6 CC0 8-bit BGM tracks** that automatically yield when another app plays audio, full **Now Playing** media controls (`Play/Pause`, `Prev/Next/Stop`, `Media Volume`), and a floating **Volume / Brightness HUD OSD**.
+- **Silky Motion, Smart Search & Battery-Friendly (new in 0.3)**
+  - Gliding dock, carousel and list highlights, rising modals, and soft screen crossfades make every D-pad press feel connected.
+  - Quick Search understands Chinese titles by Pinyin initial (`C` finds both **吃吃吃** and **Celeste**); `L1`/`R1` jump to the next letter that has apps, `L2`/`R2` hop between shelves.
+  - Pill toggle switches, inline volume/brightness meters, and a crisp speaker icon in the status bar.
+  - Adaptive frame rate: 60 FPS while you navigate, down to 20/12 FPS when idle, instantly back to 60 on any button.
 - **Handheld-Tuned Typography & Smooth 60 FPS Rendering**
   - Resolution-matched dual-tier 1:1 font baking, unified CJK line rendering with kinsoku punctuation wrapping, and a live **Font Size** setting (**Standard / Large / Extra Large** in `Menu → Display`) tuned for crisp, effortless legibility on 3.5" **640×480** (R36S), **720×720** (R36S Plus), **1024×768** (R36MAX2), and **1280×720** displays in both English and Simplified Chinese.
   - Uses a single-texture `ShapeAtlas` (`RL_QUADS`), baked point-filtered QR textures (4 vertices), minimalist list scrollbars, zero per-card scissor flushes, opaque modal occlusion culling, and Gizlet OS shared CJK fonts (`GIZLET_FONT_DIR`) to stay well within Mali-G31's 60 FPS vertex budget.

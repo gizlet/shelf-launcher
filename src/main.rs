@@ -261,11 +261,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = Input::default();
     let mut prev_stick_dir = [false; 4];
     let mut last_time = unsafe { rl::GetTime() };
+    let mut current_fps: i32 = 60;
 
     while !state.should_exit && !unsafe { rl::WindowShouldClose() } {
         let frame_start = Instant::now();
         let now = unsafe { rl::GetTime() };
-        let dt = ((now - last_time) as f32).clamp(0.001, 0.05);
+        let dt = ((now - last_time) as f32).clamp(0.001, 0.12);
         last_time = now;
 
         let frame = input.read(now);
@@ -295,6 +296,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if state.should_exit {
             break;
+        }
+
+        // Adaptive idle power-saving frame rate (60 FPS active -> 20 FPS calm Home -> 12 FPS static).
+        let desired_fps = state.target_fps();
+        if desired_fps != current_fps {
+            unsafe { rl::SetTargetFPS(desired_fps) };
+            current_fps = desired_fps;
         }
 
         let mut rctx = RenderContext {
@@ -382,9 +390,11 @@ fn run_capture(
                 qr: &mut QrCache|
      -> Result<FrameStats, Box<dyn std::error::Error>> {
         state.glyphs_dirty = true;
+        state.snap_animations();
         let mut last_stats = FrameStats::default();
         // Warm up 4 frames so smooth damp/sprites settle cleanly.
         for _ in 0..4 {
+            state.snap_animations();
             let mut rctx = RenderContext {
                 state,
                 host,
@@ -672,6 +682,39 @@ fn run_capture(
             .total_vertices(),
         );
         state.config.text_size = prev_text_size;
+        // Verify Sound tab toggles & inline meter sliders + bilingual Pinyin 'C' Quick Search.
+        state.modal = Modal::Menu {
+            tab: MenuTab::Sound,
+            row: 0,
+        };
+        worst_verts = worst_verts.max(
+            snap(
+                "extra-menu-sound.png",
+                state,
+                host,
+                fonts,
+                sprites,
+                shapes,
+                qr,
+            )?
+            .total_vertices(),
+        );
+        state.modal = Modal::Search {
+            filter_idx: 4, // 'C' — matches Chinese "吃吃吃" (Chi) + "Celeste / 蔚蓝经典版"!
+            row: 0,
+        };
+        worst_verts = worst_verts.max(
+            snap(
+                "extra-search-c.png",
+                state,
+                host,
+                fonts,
+                sprites,
+                shapes,
+                qr,
+            )?
+            .total_vertices(),
+        );
     }
 
     println!(

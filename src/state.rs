@@ -11,7 +11,8 @@
 use crate::audio::{AudioEngine, Cue};
 use crate::config::{LauncherConfig, format_half_hour};
 use crate::design::{
-    Appearance, HomeGridRule, HomeLayout, Palette, ShelfView, damp, shelf_grid_cols,
+    Appearance, HomeGridRule, HomeLayout, Palette, ShelfView, cyclic_delta, damp, damp_cyclic,
+    shelf_grid_cols,
 };
 use crate::host::{
     ALL_PERMISSIONS, AppItem, DeviceStatus, DownloadJob, ExternalEntry, ExternalVolume, HostClient,
@@ -22,6 +23,7 @@ use crate::i18n::{
     home_layout_name, lang_choice_name, light_tone_name, on_off, pick, shelf_view_name,
     sort_mode_name, sound_voice_name, text_size_name,
 };
+use crate::pinyin::name_initial;
 use crate::shelves::{Shelf, build_all_shelves, build_shelves, locate_return_focus};
 use crate::store::StoreCatalog;
 use gizlet_device_input::Button;
@@ -64,6 +66,10 @@ impl MenuTab {
     pub fn step(self, delta: i32) -> Self {
         let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0) as i32;
         Self::ALL[(idx + delta).rem_euclid(Self::ALL.len() as i32) as usize]
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&t| t == self).unwrap_or(0)
     }
 
     pub fn label(self, lang: Lang) -> &'static str {
@@ -135,6 +141,14 @@ pub enum Modal {
     },
 }
 
+/// Visual control style for the right side of a 6-Tab Menu row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuWidget {
+    Text,
+    Toggle(bool),
+    Meter(u8),
+}
+
 #[derive(Clone, Debug)]
 pub struct MenuRow {
     pub label: String,
@@ -142,6 +156,26 @@ pub struct MenuRow {
     pub action: MenuAction,
     pub enabled: bool,
     pub destructive: bool,
+}
+
+impl MenuRow {
+    pub fn widget(&self, state: &AppState) -> MenuWidget {
+        match self.action {
+            MenuAction::FavoritesFirst => MenuWidget::Toggle(state.config.favorites_first),
+            MenuAction::ShowAllShelf => MenuWidget::Toggle(state.config.show_all_shelf),
+            MenuAction::DeviceMute => MenuWidget::Toggle(state.status.muted),
+            MenuAction::BgmEnabled => MenuWidget::Toggle(state.config.bgm_enabled),
+            MenuAction::Brightness => MenuWidget::Meter(state.status.brightness),
+            MenuAction::DeviceVolume if !state.status.muted => {
+                MenuWidget::Meter(state.status.volume)
+            }
+            MenuAction::NowPlayingVolume => {
+                MenuWidget::Meter(state.status.now_playing.as_ref().map_or(0, |np| np.volume))
+            }
+            MenuAction::BgmVolume => MenuWidget::Meter(state.config.bgm_volume),
+            _ => MenuWidget::Text,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,6 +338,14 @@ pub struct AppState {
     pub anim_item_pos: f32,
     pub anim_grid_scroll: f32,
     pub anim_home_scroll: f32,
+    pub modal_t: f32,
+    pub screen_t: f32,
+    pub shelf_enter_t: f32,
+    pub shelf_slide_dir: f32,
+    pub anim_menu_tab: f32,
+    pub anim_row_slot: f32,
+    pub anim_row_snap: bool,
+    pub idle_secs: f32,
     pub dir_repeat: DirRepeat,
 }
 
@@ -398,6 +440,14 @@ impl AppState {
             anim_item_pos: item_idx as f32,
             anim_grid_scroll: 0.0,
             anim_home_scroll: 0.0,
+            modal_t: 1.0,
+            screen_t: 1.0,
+            shelf_enter_t: 1.0,
+            shelf_slide_dir: 0.0,
+            anim_menu_tab: MenuTab::Display.index() as f32,
+            anim_row_slot: 0.0,
+            anim_row_snap: true,
+            idle_secs: 0.0,
             dir_repeat: DirRepeat::default(),
         })
     }
@@ -463,6 +513,8 @@ impl AppState {
     }
 
     /// Filters installed apps matching the selected slot in `SEARCH_FILTERS`.
+    /// Matches both ASCII English names and Simplified Chinese Pinyin initials (`src/pinyin.rs`)
+    /// so Chinese-titled apps appear cleanly under A–Z instead of falling into `#`.
     pub fn search_matches(&self, filter_idx: usize) -> Vec<&AppItem> {
         let zh = self.lang().is_zh();
         let slot = SEARCH_FILTERS.get(filter_idx).copied().unwrap_or("All");
@@ -474,24 +526,15 @@ impl AppState {
                 "All" => true,
                 "Fav" => self.config.favorites.contains(&a.id),
                 "#" => {
-                    let first_en = a.name.chars().next();
-                    let first_zh = a.localized_name.chars().next();
-                    !first_en.is_some_and(|c| c.is_ascii_alphabetic())
-                        && !first_zh.is_some_and(|c| c.is_ascii_alphabetic())
+                    let en_init = name_initial(&a.name);
+                    let zh_init = name_initial(&a.localized_name);
+                    !en_init.is_some_and(|c| c.is_ascii_alphabetic())
+                        && !zh_init.is_some_and(|c| c.is_ascii_alphabetic())
                 }
                 letter => {
                     let target = letter.chars().next().unwrap_or('A');
-                    let en_hit = a
-                        .name
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.to_ascii_uppercase() == target);
-                    let zh_hit = a
-                        .localized_name
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.to_ascii_uppercase() == target);
-                    en_hit || zh_hit
+                    name_initial(&a.name) == Some(target)
+                        || name_initial(&a.localized_name) == Some(target)
                 }
             })
             .collect();
@@ -505,6 +548,94 @@ impl AppState {
             })
         });
         list
+    }
+
+    /// Returns whether a given `SEARCH_FILTERS` slot matches at least one installed app.
+    pub fn search_slot_has_matches(&self, filter_idx: usize) -> bool {
+        let slot = SEARCH_FILTERS.get(filter_idx).copied().unwrap_or("All");
+        self.raw_apps
+            .iter()
+            .filter(|a| a.kind == "app" && !a.is_self)
+            .any(|a| match slot {
+                "All" => true,
+                "Fav" => self.config.favorites.contains(&a.id),
+                "#" => {
+                    !name_initial(&a.name).is_some_and(|c| c.is_ascii_alphabetic())
+                        && !name_initial(&a.localized_name).is_some_and(|c| c.is_ascii_alphabetic())
+                }
+                letter => {
+                    let target = letter.chars().next().unwrap_or('A');
+                    name_initial(&a.name) == Some(target)
+                        || name_initial(&a.localized_name) == Some(target)
+                }
+            })
+    }
+
+    /// Smart-jumps to the previous or next non-empty slot in `SEARCH_FILTERS` (for `L1`/`R1`).
+    pub fn next_nonempty_search_filter(&self, cur: usize, dir: i32) -> usize {
+        let n = SEARCH_FILTERS.len();
+        for step in 1..n {
+            let cand = ((cur as i32 + dir * step as i32).rem_euclid(n as i32)) as usize;
+            if self.search_slot_has_matches(cand) {
+                return cand;
+            }
+        }
+        cur
+    }
+
+    /// Snaps all damped animations to their resting target (for deterministic screenshots).
+    pub fn snap_animations(&mut self) {
+        self.anim_shelf_pos = self.shelf_idx as f32;
+        self.anim_item_pos = self.item_idx as f32;
+        self.modal_t = 1.0;
+        self.screen_t = 1.0;
+        self.shelf_enter_t = 1.0;
+        self.shelf_slide_dir = 0.0;
+        if let Modal::Menu { tab, .. } = self.modal {
+            self.anim_menu_tab = tab.index() as f32;
+        }
+        self.anim_row_snap = true;
+        self.sheen_t = 1.0;
+    }
+
+    /// Adaptive idle power-saving target FPS for battery-constrained RK3326 handhelds:
+    /// 60 FPS while active/animating, 20 FPS on calm animated Home, 12 FPS on static screens/modals.
+    pub fn target_fps(&self) -> i32 {
+        let shelf_moving = if self.shelves.len() > 4 {
+            cyclic_delta(
+                self.anim_shelf_pos,
+                self.shelf_idx as f32,
+                self.shelves.len(),
+            )
+            .abs()
+                > 0.01
+        } else {
+            (self.anim_shelf_pos - self.shelf_idx as f32).abs() > 0.01
+        };
+        let item_moving = (self.anim_item_pos - self.item_idx as f32).abs() > 0.01;
+        let tab_moving = match self.modal {
+            Modal::Menu { tab, .. } => (self.anim_menu_tab - tab.index() as f32).abs() > 0.01,
+            _ => false,
+        };
+        let animating = self.idle_secs < 1.5
+            || self.sheen_t < 1.0
+            || self.modal_t < 1.0
+            || self.screen_t < 1.0
+            || self.shelf_enter_t < 1.0
+            || shelf_moving
+            || item_moving
+            || tab_moving
+            || self.toast.is_some()
+            || self.song_toast.is_some()
+            || self.osd.is_some();
+        if animating {
+            60
+        } else if self.modal == Modal::None && self.screen == Screen::Home {
+            // Animated console sprite ticks every 90–600ms; 20 FPS keeps it indistinguishable at 1/3 GPU power.
+            20
+        } else {
+            12
+        }
     }
 
     pub fn save_config(&self) {
@@ -703,11 +834,34 @@ impl AppState {
 
     pub fn tick(&mut self, dt: f32, host: &mut HostClient, audio: &mut AudioEngine) {
         self.focus_age += dt;
+        self.idle_secs = (self.idle_secs + dt).min(60.0);
         if self.sheen_t < 1.0 {
             self.sheen_t = (self.sheen_t + dt * 2.2).min(1.0);
         }
-        self.anim_shelf_pos = damp(self.anim_shelf_pos, self.shelf_idx as f32, 16.0, dt);
-        self.anim_item_pos = damp(self.anim_item_pos, self.item_idx as f32, 16.0, dt);
+        if self.modal_t < 1.0 {
+            self.modal_t = (self.modal_t + dt * 6.8).min(1.0);
+        }
+        if self.screen_t < 1.0 {
+            self.screen_t = (self.screen_t + dt * 6.5).min(1.0);
+        }
+        if self.shelf_enter_t < 1.0 {
+            self.shelf_enter_t = (self.shelf_enter_t + dt * 6.5).min(1.0);
+        }
+        if self.shelves.len() > 4 {
+            self.anim_shelf_pos = damp_cyclic(
+                self.anim_shelf_pos,
+                self.shelf_idx as f32,
+                self.shelves.len(),
+                18.0,
+                dt,
+            );
+        } else {
+            self.anim_shelf_pos = damp(self.anim_shelf_pos, self.shelf_idx as f32, 18.0, dt);
+        }
+        self.anim_item_pos = damp(self.anim_item_pos, self.item_idx as f32, 18.0, dt);
+        if let Modal::Menu { tab, .. } = self.modal {
+            self.anim_menu_tab = damp(self.anim_menu_tab, tab.index() as f32, 24.0, dt);
+        }
 
         if let Some(t) = &mut self.toast {
             t.remaining -= dt;
@@ -730,9 +884,11 @@ impl AppState {
 
         if self.store.poll() {
             self.glyphs_dirty = true;
+            self.idle_secs = 0.0;
         }
 
         for (event, data) in host.events() {
+            self.idle_secs = 0.0;
             match event.as_str() {
                 "status.changed" => self.status.apply_status_json(&data),
                 "now_playing.changed" => {
@@ -761,6 +917,40 @@ impl AppState {
     }
 
     pub fn handle_input(
+        &mut self,
+        presses: &[bool; 16],
+        held: &[bool; 16],
+        dt: f32,
+        canvas_w: f32,
+        host: &mut HostClient,
+        audio: &mut AudioEngine,
+    ) {
+        if presses.iter().any(|&v| v) || held.iter().any(|&v| v) {
+            self.idle_secs = 0.0;
+        }
+        let prev_modal = std::mem::discriminant(&self.modal);
+        let prev_was_none = self.modal == Modal::None;
+        let prev_screen = self.screen;
+        self.handle_input_inner(presses, held, dt, canvas_w, host, audio);
+
+        let cur_modal = std::mem::discriminant(&self.modal);
+        if cur_modal != prev_modal {
+            self.anim_row_snap = true;
+            if self.modal != Modal::None {
+                // Full slide-in when opening from main screen; brisk refresh when switching sub-modals.
+                self.modal_t = if prev_was_none { 0.0 } else { 0.35 };
+            }
+            if let Modal::Menu { tab, .. } = self.modal {
+                self.anim_menu_tab = tab.index() as f32;
+            }
+        }
+        if self.screen != prev_screen {
+            self.screen_t = 0.0;
+            self.anim_row_snap = true;
+        }
+    }
+
+    fn handle_input_inner(
         &mut self,
         presses: &[bool; 16],
         held: &[bool; 16],
@@ -799,6 +989,8 @@ impl AppState {
         let y_btn = p(Button::Y);
         let l_btn = p(Button::L1);
         let r_btn = p(Button::R1);
+        let l2_btn = p(Button::L2);
+        let r2_btn = p(Button::R2);
         let start_btn = p(Button::Start);
         let select_btn = p(Button::Select);
 
@@ -833,14 +1025,28 @@ impl AppState {
                     return;
                 }
                 let n_filters = SEARCH_FILTERS.len();
-                if left || l_btn {
+                if l_btn {
+                    filter_idx = self.next_nonempty_search_filter(filter_idx, -1);
+                    row = 0;
+                    self.anim_row_snap = true;
+                    self.reset_focus_timers();
+                    audio.play(Cue::Move, false);
+                } else if r_btn {
+                    filter_idx = self.next_nonempty_search_filter(filter_idx, 1);
+                    row = 0;
+                    self.anim_row_snap = true;
+                    self.reset_focus_timers();
+                    audio.play(Cue::Move, false);
+                } else if left {
                     filter_idx = (filter_idx + n_filters - 1) % n_filters;
                     row = 0;
+                    self.anim_row_snap = true;
                     self.reset_focus_timers();
                     audio.play(Cue::Move, left_rep);
-                } else if right || r_btn {
+                } else if right {
                     filter_idx = (filter_idx + 1) % n_filters;
                     row = 0;
+                    self.anim_row_snap = true;
                     self.reset_focus_timers();
                     audio.play(Cue::Move, right_rep);
                 }
@@ -1858,10 +2064,12 @@ impl AppState {
                 if l_btn {
                     tab = tab.step(-1);
                     row = 0;
+                    self.anim_row_snap = true;
                     audio.play(Cue::Move, false);
                 } else if r_btn {
                     tab = tab.step(1);
                     row = 0;
+                    self.anim_row_snap = true;
                     audio.play(Cue::Move, false);
                 }
                 let rows = self.menu_rows(tab, host, audio);
@@ -1943,12 +2151,23 @@ impl AppState {
                     return;
                 }
                 let prev = self.shelf_idx;
+                let mut slide_dir = 0.0f32;
                 match self.config.home_layout {
                     HomeLayout::Spotlight | HomeLayout::Gallery => {
                         if left || l_btn {
                             self.shelf_idx = (self.shelf_idx + count - 1) % count;
+                            slide_dir = -1.0;
                         } else if right || r_btn {
                             self.shelf_idx = (self.shelf_idx + 1) % count;
+                            slide_dir = 1.0;
+                        } else if l2_btn {
+                            let step = 3.min(count.saturating_sub(1));
+                            self.shelf_idx = (self.shelf_idx + count - step) % count;
+                            slide_dir = -1.0;
+                        } else if r2_btn {
+                            let step = 3.min(count.saturating_sub(1));
+                            self.shelf_idx = (self.shelf_idx + step) % count;
+                            slide_dir = 1.0;
                         }
                     }
                     HomeLayout::Grid => {
@@ -1978,11 +2197,17 @@ impl AppState {
                             } else if !down_rep {
                                 audio.play(Cue::Edge, false);
                             }
+                        } else if l2_btn {
+                            self.shelf_idx = self.shelf_idx.saturating_sub(cols);
+                        } else if r2_btn {
+                            self.shelf_idx = (self.shelf_idx + cols).min(count - 1);
                         }
                     }
                 }
                 if self.shelf_idx != prev {
                     self.config.last_shelf_key = Some(self.shelves[self.shelf_idx].key.clone());
+                    self.shelf_slide_dir = slide_dir;
+                    self.shelf_enter_t = 0.0;
                     self.reset_focus_timers();
                     audio.play(Cue::Move, left_rep || right_rep || up_rep || down_rep);
                 }
@@ -2023,6 +2248,23 @@ impl AppState {
                     self.screen = Screen::Home;
                     self.reset_focus_timers();
                     audio.play(Cue::Back, false);
+                    return;
+                }
+                if (l2_btn || r2_btn) && self.shelves.len() > 1 {
+                    let sc = self.shelves.len();
+                    self.shelf_idx = if l2_btn {
+                        (self.shelf_idx + sc - 1) % sc
+                    } else {
+                        (self.shelf_idx + 1) % sc
+                    };
+                    self.config.last_shelf_key = Some(self.shelves[self.shelf_idx].key.clone());
+                    self.item_idx = 0;
+                    self.anim_item_pos = 0.0;
+                    self.anim_grid_scroll = 0.0;
+                    self.anim_row_snap = true;
+                    self.screen_t = 0.0;
+                    self.reset_focus_timers();
+                    audio.play(Cue::Move, false);
                     return;
                 }
                 let Some(shelf) = self.shelves.get(self.shelf_idx) else {
@@ -3598,6 +3840,78 @@ mod tests {
             &mut audio,
         );
         assert!(state.should_exit);
+
+        let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn pinyin_and_english_search_matches_and_smart_jump() {
+        let mut host = HostClient::Demo(DemoHost::default());
+        let cfg_path =
+            std::env::temp_dir().join(format!("shelf-pinyin-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&cfg_path);
+        let state = AppState::new(&mut host, cfg_path.clone(), true, None).unwrap();
+
+        // Filter 'C' (index 4: All=0, Fav=1, A=2, B=3, C=4) matches Chinese "吃吃吃" (Chi)
+        // AND English "Celeste" ("蔚蓝经典版")!
+        let c_idx = SEARCH_FILTERS.iter().position(|&s| s == "C").unwrap();
+        let c_matches = state.search_matches(c_idx);
+        assert!(
+            c_matches.iter().any(|a| a.id == "io.gizlet.overeaten"),
+            "expected '吃吃吃' under C"
+        );
+        assert!(
+            c_matches.iter().any(|a| a.id == "io.gizlet.port.celeste"),
+            "expected 'Celeste / 蔚蓝经典版' under C"
+        );
+        // Filter 'W' matches "蔚蓝经典版" via Pinyin initial 'W' too!
+        let w_idx = SEARCH_FILTERS.iter().position(|&s| s == "W").unwrap();
+        assert!(
+            state
+                .search_matches(w_idx)
+                .iter()
+                .any(|a| a.id == "io.gizlet.port.celeste")
+        );
+        // Smart jump skips empty slots and always lands on a populated slot
+        let next = state.next_nonempty_search_filter(c_idx, 1);
+        assert!(state.search_slot_has_matches(next));
+
+        let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn idle_target_fps_scales_down_and_wakes_on_input() {
+        let mut host = HostClient::Demo(DemoHost::default());
+        let cfg_path =
+            std::env::temp_dir().join(format!("shelf-idle-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&cfg_path);
+        let mut state = AppState::new(&mut host, cfg_path.clone(), true, None).unwrap();
+        let mut audio = AudioEngine::new(PathBuf::from("assets"), false, OtherAudio::default());
+        state.snap_animations();
+        assert_eq!(state.target_fps(), 60);
+
+        // After 2 seconds idle on animated Home -> 20 FPS power-saving cadence
+        state.idle_secs = 2.0;
+        assert_eq!(state.target_fps(), 20);
+
+        // On a settled static Modal -> 12 FPS
+        state.modal = Modal::Menu {
+            tab: MenuTab::Display,
+            row: 0,
+        };
+        state.snap_animations();
+        assert_eq!(state.target_fps(), 12);
+
+        // Any button press instantly wakes back to 60 FPS!
+        state.handle_input(
+            &press(Button::Down),
+            &[false; 16],
+            0.016,
+            1024.0,
+            &mut host,
+            &mut audio,
+        );
+        assert_eq!(state.target_fps(), 60);
 
         let _ = std::fs::remove_file(&cfg_path);
     }

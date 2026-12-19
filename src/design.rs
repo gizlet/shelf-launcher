@@ -744,6 +744,34 @@ pub fn damp(current: f32, target: f32, speed: f32, dt: f32) -> f32 {
     current + (target - current) * alpha
 }
 
+/// Shortest signed angular distance from `from` to `to` on a ring of length `count`.
+pub fn cyclic_delta(from: f32, to: f32, count: usize) -> f32 {
+    if count <= 1 {
+        return 0.0;
+    }
+    let n = count as f32;
+    let mut d = (to - from).rem_euclid(n);
+    if d > n * 0.5 {
+        d -= n;
+    }
+    d
+}
+
+/// Shortest-path cyclic exponential damp on `[0, count)` for wrap-around carousels.
+pub fn damp_cyclic(current: f32, target: f32, count: usize, speed: f32, dt: f32) -> f32 {
+    if count <= 1 {
+        return 0.0;
+    }
+    let n = count as f32;
+    let cur = current.rem_euclid(n);
+    let delta = cyclic_delta(cur, target.rem_euclid(n), count);
+    if delta.abs() < 0.002 {
+        return target.rem_euclid(n);
+    }
+    let alpha = 1.0 - (-speed * dt.clamp(0.0, 0.1)).exp();
+    (cur + delta * alpha).rem_euclid(n)
+}
+
 pub fn ease_out_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
@@ -831,5 +859,16 @@ mod tests {
         assert_eq!(HomeGridRule::for_count(7, 1024.0).cols, 4);
         assert_eq!(HomeGridRule::for_count(9, 1024.0).still_size, 136.0);
         assert_eq!(HomeGridRule::for_count(15, 1024.0).still_size, 122.0);
+    }
+
+    #[test]
+    fn cyclic_damp_takes_shortest_wrap_path() {
+        assert!((cyclic_delta(10.0, 0.0, 11) - 1.0).abs() < 1e-4);
+        assert!((cyclic_delta(0.0, 10.0, 11) + 1.0).abs() < 1e-4);
+        let next = damp_cyclic(10.0, 0.0, 11, 18.0, 0.016);
+        assert!(
+            next > 10.0 && next < 11.0,
+            "expected wrap forward, got {next}"
+        );
     }
 }
