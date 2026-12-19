@@ -171,7 +171,9 @@ pub fn platform_label(raw: Option<&str>, zh: bool) -> &'static str {
     if zh { "其他" } else { "Other" }
 }
 
-pub fn build_shelves(raw_apps: &[AppItem], cfg: &LauncherConfig, zh: bool) -> Vec<Shelf> {
+/// Builds every non-empty shelf in the user's preferred order (including hidden shelves,
+/// for use inside the Shelf Manager modal).
+pub fn build_all_shelves(raw_apps: &[AppItem], cfg: &LauncherConfig, zh: bool) -> Vec<Shelf> {
     let visible: Vec<AppItem> = raw_apps
         .iter()
         .filter(|a| a.kind == "app" && !a.is_self)
@@ -310,7 +312,34 @@ pub fn build_shelves(raw_apps: &[AppItem], cfg: &LauncherConfig, zh: bool) -> Ve
         });
     }
 
+    // Apply custom user shelf order when configured.
+    if !cfg.shelf_order.is_empty() {
+        let mut ordered = Vec::with_capacity(shelves.len());
+        for wanted in &cfg.shelf_order {
+            if let Some(pos) = shelves.iter().position(|s| &s.key == wanted) {
+                ordered.push(shelves.remove(pos));
+            }
+        }
+        ordered.extend(shelves);
+        shelves = ordered;
+    }
+
     shelves
+}
+
+/// Builds visible shelves on Home, applying both custom order and `hidden_shelves`
+/// (falling back to all shelves if every shelf was hidden).
+pub fn build_shelves(raw_apps: &[AppItem], cfg: &LauncherConfig, zh: bool) -> Vec<Shelf> {
+    let all = build_all_shelves(raw_apps, cfg, zh);
+    if cfg.hidden_shelves.is_empty() {
+        return all;
+    }
+    let filtered: Vec<Shelf> = all
+        .iter()
+        .filter(|s| !cfg.hidden_shelves.contains(&s.key))
+        .cloned()
+        .collect();
+    if filtered.is_empty() { all } else { filtered }
 }
 
 fn sort_apps(

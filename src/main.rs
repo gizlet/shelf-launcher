@@ -22,6 +22,7 @@ use shelf_launcher::config::LauncherConfig;
 use shelf_launcher::design::{Appearance, HomeLayout, ShelfView};
 use shelf_launcher::fonts::FontBank;
 use shelf_launcher::host::{HostClient, StartupHost};
+use shelf_launcher::qr::QrCache;
 use shelf_launcher::shapes::{FrameStats, ShapeAtlas};
 use shelf_launcher::sprites::SpriteBank;
 use shelf_launcher::state::{AppState, MenuTab, Modal, Screen};
@@ -227,19 +228,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut fonts = FontBank::new(&assets_root);
     let mut sprites = SpriteBank::new(&assets_root);
     let mut shapes = ShapeAtlas::new();
+    let mut qr = QrCache::new();
 
     if let Some(out_dir) = args.capture_dir {
         let res = run_capture(
             &out_dir,
             args.capture_setup,
             &mut state,
-            &host,
+            &mut host,
             &audio,
             &mut fonts,
             &mut sprites,
             &mut shapes,
+            &mut qr,
         );
         let _ = std::fs::remove_file(&config_path);
+        qr.unload();
         shapes.unload();
         sprites.unload();
         fonts.unload();
@@ -300,6 +304,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fonts: &mut fonts,
             sprites: &mut sprites,
             shapes: &mut shapes,
+            qr: &mut qr,
             dt,
             capture_mode: false,
         };
@@ -333,6 +338,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     state.save_config();
+    qr.unload();
     shapes.unload();
     sprites.unload();
     fonts.unload();
@@ -346,15 +352,16 @@ fn run_capture(
     out_dir: &Path,
     include_extra_checks: bool,
     state: &mut AppState,
-    host: &HostClient,
+    host: &mut HostClient,
     audio: &AudioEngine,
     fonts: &mut FontBank,
     sprites: &mut SpriteBank,
     shapes: &mut ShapeAtlas,
+    qr: &mut QrCache,
 ) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(out_dir)?;
 
-    // Seed favorites so Favorites shelf and hearts appear authentically.
+    // Seed favorites & pre-load tools data so all screens capture authentically.
     state.config.favorites.insert("io.gizlet.overeaten".into());
     state.config.favorites.insert("io.gizlet.gba.minish".into());
     state
@@ -362,12 +369,17 @@ fn run_capture(
         .favorites
         .insert("io.gizlet.port.celeste".into());
     state.rebuild_shelves_preserving_focus();
+    state.load_external_volumes(host);
+    state.load_saves(host);
+    state.load_storage(host);
 
     let snap = |name: &str,
                 state: &mut AppState,
+                host: &HostClient,
                 fonts: &mut FontBank,
                 sprites: &mut SpriteBank,
-                shapes: &mut ShapeAtlas|
+                shapes: &mut ShapeAtlas,
+                qr: &mut QrCache|
      -> Result<FrameStats, Box<dyn std::error::Error>> {
         state.glyphs_dirty = true;
         let mut last_stats = FrameStats::default();
@@ -380,6 +392,7 @@ fn run_capture(
                 fonts,
                 sprites,
                 shapes,
+                qr,
                 dt: 0.05,
                 capture_mode: true,
             };
@@ -418,8 +431,18 @@ fn run_capture(
         state.shelf_idx = i;
         state.anim_shelf_pos = i as f32;
     }
-    worst_verts = worst_verts
-        .max(snap("01-spotlight-light.png", state, fonts, sprites, shapes)?.total_vertices());
+    worst_verts = worst_verts.max(
+        snap(
+            "01-spotlight-light.png",
+            state,
+            host,
+            fonts,
+            sprites,
+            shapes,
+            qr,
+        )?
+        .total_vertices(),
+    );
 
     // 2. Dark Home Spotlight (focused on Native Games)
     state.config.appearance = Appearance::Dark;
@@ -427,8 +450,18 @@ fn run_capture(
         state.shelf_idx = i;
         state.anim_shelf_pos = i as f32;
     }
-    worst_verts = worst_verts
-        .max(snap("02-spotlight-dark.png", state, fonts, sprites, shapes)?.total_vertices());
+    worst_verts = worst_verts.max(
+        snap(
+            "02-spotlight-dark.png",
+            state,
+            host,
+            fonts,
+            sprites,
+            shapes,
+            qr,
+        )?
+        .total_vertices(),
+    );
 
     // 3. Adaptive Home Grid (Light Warm)
     state.config.appearance = Appearance::Light;
@@ -436,8 +469,8 @@ fn run_capture(
     if let Some(i) = state.shelves.iter().position(|s| s.key == "snes") {
         state.shelf_idx = i;
     }
-    worst_verts =
-        worst_verts.max(snap("03-home-grid.png", state, fonts, sprites, shapes)?.total_vertices());
+    worst_verts = worst_verts
+        .max(snap("03-home-grid.png", state, host, fonts, sprites, shapes, qr)?.total_vertices());
 
     // 4. Shelf Covers Carousel (Native Games, Light)
     state.screen = Screen::Shelf;
@@ -448,8 +481,18 @@ fn run_capture(
     state.item_idx = 1;
     state.anim_item_pos = 1.0;
     state.sheen_t = 1.0;
-    worst_verts = worst_verts
-        .max(snap("04-shelf-covers.png", state, fonts, sprites, shapes)?.total_vertices());
+    worst_verts = worst_verts.max(
+        snap(
+            "04-shelf-covers.png",
+            state,
+            host,
+            fonts,
+            sprites,
+            shapes,
+            qr,
+        )?
+        .total_vertices(),
+    );
 
     // 5. Shelf Split List View (Dark)
     state.config.appearance = Appearance::Dark;
@@ -459,35 +502,136 @@ fn run_capture(
     }
     state.item_idx = 0;
     state.sheen_t = 1.0;
-    worst_verts =
-        worst_verts.max(snap("05-shelf-list.png", state, fonts, sprites, shapes)?.total_vertices());
+    worst_verts = worst_verts
+        .max(snap("05-shelf-list.png", state, host, fonts, sprites, shapes, qr)?.total_vertices());
 
     // 6. Theme Editor with Live Dual Light/Dark Previews
     state.config.appearance = Appearance::Light;
     state.screen = Screen::Home;
     state.config.home_layout = HomeLayout::Spotlight;
     state.modal = Modal::ThemeEditor { row: 1 };
-    worst_verts = worst_verts
-        .max(snap("06-theme-preview.png", state, fonts, sprites, shapes)?.total_vertices());
+    worst_verts = worst_verts.max(
+        snap(
+            "06-theme-preview.png",
+            state,
+            host,
+            fonts,
+            sprites,
+            shapes,
+            qr,
+        )?
+        .total_vertices(),
+    );
 
-    // 7. Welcome / ZyperOS Upstream Attribution Card
-    state.modal = Modal::Welcome;
+    // 7. Complete 6-Tab Tools Hub (Store Picks, External Files, Save Vault, Storage, Downloads, Services)
+    state.modal = Modal::Menu {
+        tab: MenuTab::Tools,
+        row: 0,
+    };
     worst_verts = worst_verts
-        .max(snap("07-about-zyperos.png", state, fonts, sprites, shapes)?.total_vertices());
+        .max(snap("07-tools-hub.png", state, host, fonts, sprites, shapes, qr)?.total_vertices());
+
+    // 8. Welcome / ZyperOS Upstream Attribution Card with Scannable QR Code
+    state.modal = Modal::Welcome;
+    worst_verts = worst_verts.max(
+        snap(
+            "08-about-zyperos.png",
+            state,
+            host,
+            fonts,
+            sprites,
+            shapes,
+            qr,
+        )?
+        .total_vertices(),
+    );
 
     if include_extra_checks {
-        // Extra verification shots (Shelf Grid, Menu, Setup Guide) for multi-resolution audit.
+        // Extra verification shots for multi-resolution typography & feature audit.
         state.modal = Modal::SetupGuide {
             connect_error: None,
         };
-        worst_verts = worst_verts
-            .max(snap("extra-setup-guide.png", state, fonts, sprites, shapes)?.total_vertices());
-        state.modal = Modal::Menu {
-            tab: MenuTab::Display,
-            row: 0,
+        worst_verts = worst_verts.max(
+            snap(
+                "extra-setup-guide.png",
+                state,
+                host,
+                fonts,
+                sprites,
+                shapes,
+                qr,
+            )?
+            .total_vertices(),
+        );
+        state.modal = Modal::Search {
+            filter_idx: 0,
+            row: 1,
         };
-        worst_verts = worst_verts
-            .max(snap("extra-menu.png", state, fonts, sprites, shapes)?.total_vertices());
+        worst_verts = worst_verts.max(
+            snap("extra-search.png", state, host, fonts, sprites, shapes, qr)?.total_vertices(),
+        );
+        state.modal = Modal::Files {
+            vol_idx: 0,
+            path: Vec::new(),
+            row: 3,
+            confirm_rm: false,
+        };
+        worst_verts = worst_verts.max(
+            snap("extra-files.png", state, host, fonts, sprites, shapes, qr)?.total_vertices(),
+        );
+        state.modal = Modal::Saves {
+            row: 0,
+            confirm_clear: false,
+        };
+        worst_verts = worst_verts.max(
+            snap("extra-saves.png", state, host, fonts, sprites, shapes, qr)?.total_vertices(),
+        );
+        state.modal = Modal::Storage {
+            row: 0,
+            confirm_uninstall: false,
+        };
+        worst_verts = worst_verts.max(
+            snap("extra-storage.png", state, host, fonts, sprites, shapes, qr)?.total_vertices(),
+        );
+        state.modal = Modal::StorePicks { row: 0 };
+        worst_verts = worst_verts.max(
+            snap(
+                "extra-store-picks.png",
+                state,
+                host,
+                fonts,
+                sprites,
+                shapes,
+                qr,
+            )?
+            .total_vertices(),
+        );
+        state.modal = Modal::Permissions { row: 0 };
+        worst_verts = worst_verts.max(
+            snap(
+                "extra-permissions.png",
+                state,
+                host,
+                fonts,
+                sprites,
+                shapes,
+                qr,
+            )?
+            .total_vertices(),
+        );
+        state.modal = Modal::ShelfManager { row: 0 };
+        worst_verts = worst_verts.max(
+            snap(
+                "extra-shelf-mgr.png",
+                state,
+                host,
+                fonts,
+                sprites,
+                shapes,
+                qr,
+            )?
+            .total_vertices(),
+        );
         state.modal = Modal::None;
         state.screen = Screen::Shelf;
         if let Some(i) = state.shelves.iter().position(|s| s.key == "native") {
@@ -495,8 +639,18 @@ fn run_capture(
             state.config.set_shelf_view("native", ShelfView::Grid);
         }
         state.item_idx = 0;
-        worst_verts = worst_verts
-            .max(snap("extra-shelf-grid.png", state, fonts, sprites, shapes)?.total_vertices());
+        worst_verts = worst_verts.max(
+            snap(
+                "extra-shelf-grid.png",
+                state,
+                host,
+                fonts,
+                sprites,
+                shapes,
+                qr,
+            )?
+            .total_vertices(),
+        );
     }
 
     println!(

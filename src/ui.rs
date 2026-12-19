@@ -1,29 +1,33 @@
-//! Complete ZyperOS-inspired UI renderer for Shelf Launcher:
-//! - Single-texture `ShapeAtlas` (`RL_QUADS`) keeping every scene well below the
-//!   RK3326 / Mali-G31 Panfrost 3,500-vertex 60 FPS redline
-//! - Zero per-card scissor flushes, zero corner bleed, hollow 4-strip modal scrims
-//! - Responsive adaptation across 640×480, 720×720, 1024×768, and 1280×720+
-//! - Persistent top status bar & overlap-proof bottom key legend
-//! - Spotlight, Gallery, and Adaptive Grid Home screens with animated 256×256 console sprites
-//! - Covers carousel, Grid, and split List game shelves with aspect-preserving icons
-//! - Setup Guide, 5-tab Menu, Live Dual Theme Preview, App Details, Welcome & Licenses modals
+//! Complete ZyperOS-inspired UI renderer for Shelf Launcher (`v0.2.0`):
+//! - Calibrated handheld `TypeRole` typography scale (crisp & effortless on 3.5" 640×480 R36S,
+//!   720×720 R36S Plus, 1024×768 R36MAX2, and 1280×720 wide panels)
+//! - Single-texture `ShapeAtlas` (`RL_QUADS`) + baked point-filtered QR textures (4v/QR)
+//!   keeping every scene & modal well below the RK3326 / Mali-G31 3,500-vertex 60 FPS redline
+//! - Zero per-card scissor flushes, zero corner bleed, hollow 4-strip modal scrims, opaque occlusion culling
+//! - Complete feature suite: Spotlight/Gallery/Grid Home, Covers/Grid/List Shelves, A–Z Quick Search,
+//!   Shelf Manager, 6-Tab Menu, Live Dual Theme Preview, Store Picks, External Files & .gzl Installer,
+//!   Save Vault, Storage & Uninstall, Downloads Queue, Services, Permissions Inspector, Welcome + QR,
+//!   Licenses, and Floating Volume/Brightness OSD HUD.
 //!
 //! SPDX-License-Identifier: GPL-3.0-only
 
 use crate::audio::AudioEngine;
 use crate::design::{
-    Canvas, Corners, HighlightStyle, HomeGridRule, HomeLayout, Palette, Rgba, ShelfView, damp,
-    ease_out_cubic, shelf_grid_cols,
+    Canvas, Corners, HighlightStyle, HomeGridRule, HomeLayout, Palette, Rgba, ShelfView, TypeRole,
+    damp, ease_out_cubic, shelf_grid_cols,
 };
 use crate::fonts::{FontBank, Weight};
-use crate::host::{AppItem, HostClient};
+use crate::host::{ALL_PERMISSIONS, AppItem, HostClient, format_bytes};
 use crate::i18n::{self, Lang, home_layout_name, item_count, pick, relative_time, shelf_view_name};
+use crate::qr::QrCache;
 use crate::shapes::{FrameStats, ShapeAtlas};
 use crate::shelves::{Shelf, platform_label};
 use crate::sprites::SpriteBank;
 use crate::state::{
-    AppState, MenuTab, Modal, Screen, ThemeRowKind, format_clock, theme_row_label_value, unix_now,
+    AppState, MenuTab, Modal, OsdHud, SEARCH_FILTERS, Screen, ThemeRowKind, format_clock,
+    theme_row_label_value, unix_now,
 };
+use crate::store::StoreLoadState;
 use raylib_sys as rl;
 
 pub struct RenderContext<'a> {
@@ -33,6 +37,7 @@ pub struct RenderContext<'a> {
     pub fonts: &'a mut FontBank,
     pub sprites: &'a mut SpriteBank,
     pub shapes: &'a mut ShapeAtlas,
+    pub qr: &'a mut QrCache,
     pub dt: f32,
     pub capture_mode: bool,
 }
@@ -68,14 +73,7 @@ pub fn render_frame(ctx: &mut RenderContext<'_>) -> FrameStats {
         rl::ClearBackground(pal.ground.into());
     }
 
-    let full_modal = matches!(
-        ctx.state.modal,
-        Modal::SetupGuide { .. }
-            | Modal::Welcome
-            | Modal::Menu { .. }
-            | Modal::ThemeEditor { .. }
-            | Modal::Licenses { .. }
-    );
+    let full_modal = !matches!(ctx.state.modal, Modal::None | Modal::AppDetails { .. });
 
     draw_top_bar(
         &c,
@@ -109,9 +107,27 @@ pub fn render_frame(ctx: &mut RenderContext<'_>) -> FrameStats {
             ctx.fonts,
             ctx.shapes,
         ),
-        Modal::Welcome => draw_welcome_modal(&c, &pal, ctx.state, ctx.fonts, ctx.shapes),
-        Modal::AppDetails { app_id, row } => {
-            draw_app_details_modal(&c, &pal, &app_id, row, ctx);
+        Modal::Welcome => draw_welcome_modal(
+            &c,
+            &pal,
+            ctx.state,
+            ctx.fonts,
+            ctx.shapes,
+            ctx.qr,
+            ctx.sprites,
+        ),
+        Modal::Search { filter_idx, row } => {
+            draw_search_modal(&c, &pal, filter_idx, row, ctx.state, ctx.fonts, ctx.shapes);
+        }
+        Modal::ShelfManager { row } => {
+            draw_shelf_manager_modal(&c, &pal, row, ctx.state, ctx.fonts, ctx.shapes);
+        }
+        Modal::AppDetails {
+            app_id,
+            row,
+            confirm_uninstall,
+        } => {
+            draw_app_details_modal(&c, &pal, &app_id, row, confirm_uninstall, ctx);
         }
         Modal::Menu { tab, row } => {
             draw_menu_modal(
@@ -121,9 +137,69 @@ pub fn render_frame(ctx: &mut RenderContext<'_>) -> FrameStats {
         Modal::ThemeEditor { row } => {
             draw_theme_editor_modal(&c, &pal, row, ctx.state, ctx.fonts, ctx.shapes);
         }
+        Modal::StorePicks { row } => {
+            draw_store_picks_modal(&c, &pal, row, ctx.state, ctx.fonts, ctx.shapes);
+        }
+        Modal::Files {
+            vol_idx,
+            path,
+            row,
+            confirm_rm,
+        } => {
+            draw_files_modal(
+                &c, &pal, vol_idx, &path, row, confirm_rm, ctx.state, ctx.host, ctx.fonts,
+                ctx.shapes,
+            );
+        }
+        Modal::Saves { row, confirm_clear } => {
+            draw_saves_modal(
+                &c,
+                &pal,
+                row,
+                confirm_clear,
+                ctx.state,
+                ctx.fonts,
+                ctx.shapes,
+            );
+        }
+        Modal::Storage {
+            row,
+            confirm_uninstall,
+        } => {
+            draw_storage_modal(
+                &c,
+                &pal,
+                row,
+                confirm_uninstall,
+                ctx.state,
+                ctx.fonts,
+                ctx.shapes,
+            );
+        }
+        Modal::Downloads { row } => {
+            draw_downloads_modal(&c, &pal, row, ctx.state, ctx.fonts, ctx.shapes);
+        }
+        Modal::Services { row } => {
+            draw_services_modal(&c, &pal, row, ctx.state, ctx.fonts, ctx.shapes);
+        }
+        Modal::Permissions { row } => {
+            draw_permissions_modal(&c, &pal, row, ctx.state, ctx.host, ctx.fonts, ctx.shapes);
+        }
         Modal::Licenses { page } => {
             draw_licenses_modal(&c, &pal, page, ctx.state, ctx.fonts, ctx.shapes);
         }
+    }
+
+    // Floating Volume / Brightness OSD HUD (`DESIGN.md` §11.6)
+    if let Some(osd) = &ctx.state.osd {
+        draw_osd_hud(
+            &c,
+            &pal,
+            osd,
+            ctx.state.config.corners,
+            ctx.fonts,
+            ctx.shapes,
+        );
     }
 
     // Floating Song Pop-up / Status Toast
@@ -157,11 +233,32 @@ fn prelearn_glyphs(state: &AppState, host: &HostClient, audio: &AudioEngine, fon
     for shelf in &state.shelves {
         fonts.learn(shelf.short_name(zh));
         fonts.learn(shelf.full_name(zh));
-        for app in &shelf.apps {
-            fonts.learn(app.display_name(zh));
-        }
     }
-    if let Some(msg) = &state.permission_warning {
+    for app in &state.raw_apps {
+        fonts.learn(app.display_name(zh));
+    }
+    for pick_item in &state.store.picks {
+        fonts.learn(pick_item.display_name(lang));
+        fonts.learn(pick_item.display_desc(lang));
+    }
+    for e in &state.ext_entries {
+        fonts.learn(&e.name);
+    }
+    for s in &state.saves_list {
+        fonts.learn(&s.name);
+    }
+    for d in &state.downloads {
+        fonts.learn(&d.name);
+    }
+    for msg in [
+        state.permission_warning.as_deref(),
+        state.ext_error.as_deref(),
+        state.saves_error.as_deref(),
+        state.storage_error.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         fonts.learn(msg);
     }
     if let Some(t) = &state.toast {
@@ -169,6 +266,9 @@ fn prelearn_glyphs(state: &AppState, host: &HostClient, audio: &AudioEngine, fon
     }
     if let Some(t) = &state.song_toast {
         fonts.learn(&t.text);
+    }
+    if let Some(o) = &state.osd {
+        fonts.learn(&o.label);
     }
     if let Some(np) = &state.status.now_playing {
         fonts.learn(&np.title);
@@ -204,13 +304,55 @@ fn prelearn_glyphs(state: &AppState, host: &HostClient, audio: &AudioEngine, fon
         fonts.learn(l);
         fonts.learn(v);
     }
+    for (_, en, zh_l) in ALL_PERMISSIONS {
+        fonts.learn(en);
+        fonts.learn(zh_l);
+    }
     // Pre-seed every Chinese & punctuation character used anywhere in the UI once.
     fonts.learn(i18n::ZH_UI_SEED);
 }
 
 // ---------------------------------------------------------------------------
-// Key legend helper
+// Shared Modal Chrome & Key Legend Helpers
 // ---------------------------------------------------------------------------
+
+struct ModalFrame {
+    mx: f32,
+    my: f32,
+    mw: f32,
+    mh: f32,
+}
+
+fn draw_modal_shell(
+    c: &Canvas,
+    pal: &Palette,
+    corners: Corners,
+    shapes: &mut ShapeAtlas,
+    mw: f32,
+    mh: f32,
+) -> ModalFrame {
+    let top_safe = 62.0;
+    let bottom_safe = 20.0;
+    let avail_h = (c.h - top_safe - bottom_safe).max(320.0);
+    let mh = mh.min(avail_h);
+    let mx = (c.w - mw) * 0.5;
+    let my = top_safe + (avail_h - mh) * 0.5;
+    let panel = c.rect(mx, my, mw, mh);
+    let modal_r = match corners {
+        Corners::Square => 0.0,
+        Corners::Rounded => c.s(22.0),
+    };
+    shapes.scrim_around(c.screen_w, c.screen_h, panel, modal_r, pal.scrim_menu);
+    shapes.soft_shadow(panel, corners, c.s(22.0), c.s(14.0), pal.dark);
+    shapes.panel(
+        panel,
+        corners,
+        c.s(22.0),
+        pal.surface,
+        Some((pal.edge, c.px(2.5))),
+    );
+    ModalFrame { mx, my, mw, mh }
+}
 
 /// Draws a circular or pill button badge + label, returning total logical width consumed.
 #[allow(clippy::too_many_arguments)]
@@ -226,11 +368,11 @@ fn draw_key_hint(
     is_pill: bool,
     accented: bool,
 ) -> f32 {
-    let h = 28.0;
-    let glyph_size = c.s(18.0);
-    let label_size = c.s(22.0);
+    let h = 34.0;
+    let glyph_size = c.font(TypeRole::Badge);
+    let label_size = c.font(TypeRole::Action);
     let glyph_w_u = if is_pill {
-        (fonts.measure(glyph, glyph_size, Weight::Bold) / c.scale + 18.0).max(46.0)
+        (fonts.measure(glyph, glyph_size, Weight::Bold) / c.scale + 20.0).max(52.0)
     } else {
         h
     };
@@ -245,14 +387,14 @@ fn draw_key_hint(
     fonts.draw_centered(
         glyph,
         badge_rect.x + badge_rect.width * 0.5,
-        badge_rect.y + (badge_rect.height - glyph_size) * 0.45,
+        badge_rect.y + (badge_rect.height - glyph_size) * 0.48,
         glyph_size,
         Weight::Bold,
         badge_fg,
     );
 
     let text_x = c.x(ux + glyph_w_u + 10.0);
-    let text_y = c.y(uy) + (c.s(h) - label_size) * 0.45;
+    let text_y = c.y(uy) + (c.s(h) - label_size) * 0.48;
     let text_color = if accented { pal.text } else { pal.text_dim };
     fonts.draw(
         label,
@@ -274,13 +416,15 @@ fn measure_key_hint_u(
     label: &str,
     is_pill: bool,
 ) -> f32 {
-    let h = 28.0;
+    let h = 34.0;
+    let glyph_size = c.font(TypeRole::Badge);
+    let label_size = c.font(TypeRole::Action);
     let glyph_w_u = if is_pill {
-        (fonts.measure(glyph, c.s(18.0), Weight::Bold) / c.scale + 18.0).max(46.0)
+        (fonts.measure(glyph, glyph_size, Weight::Bold) / c.scale + 20.0).max(52.0)
     } else {
         h
     };
-    let label_w_u = fonts.measure(label, c.s(22.0), Weight::Regular) / c.scale;
+    let label_w_u = fonts.measure(label, label_size, Weight::Regular) / c.scale;
     glyph_w_u + 10.0 + label_w_u
 }
 
@@ -300,21 +444,23 @@ fn draw_top_bar(
 ) {
     let lang = state.lang();
     let clock = format_clock(state.profile.clock_24h, capture_mode);
-    let top_y = 22.0;
+    let top_y = 18.0;
+    let clock_px = c.font(TypeRole::TopClock);
 
-    // Top-left: crisp clock
+    // Top-left: crisp clock (`topbar-clock`)
     fonts.draw(
         &clock,
-        c.x(36.0),
+        c.x(32.0),
         c.y(top_y),
-        c.s(28.0),
+        clock_px,
         Weight::Bold,
         pal.text_soft,
     );
 
-    // Contextual pill badges next to clock (Demo / Preview / Kids / Downloads / Now Playing)
-    let mut badge_x = 36.0 + fonts.measure(&clock, c.s(28.0), Weight::Bold) / c.scale + 20.0;
-    if state.setup_mode {
+    // Contextual pill badges next to clock
+    let mut badge_x = 32.0 + fonts.measure(&clock, clock_px, Weight::Bold) / c.scale + 18.0;
+    let max_badge_x = c.w * 0.62;
+    if state.setup_mode && badge_x < max_badge_x {
         badge_x += draw_status_pill(
             c,
             pal,
@@ -325,8 +471,8 @@ fn draw_top_bar(
             pick(lang, "Demo Mode", "演示模式"),
             pal.raised,
             pal.accent_ink,
-        ) + 12.0;
-    } else if host.is_preview() {
+        ) + 10.0;
+    } else if host.is_preview() && badge_x < max_badge_x {
         badge_x += draw_status_pill(
             c,
             pal,
@@ -334,11 +480,11 @@ fn draw_top_bar(
             shapes,
             badge_x,
             top_y + 1.0,
-            pick(lang, "Preview · Read-only", "试用模式 · 只读"),
+            pick(lang, "Preview · Read-only", "试用 · 只读"),
             pal.raised,
             pal.text_soft,
-        ) + 12.0;
-    } else if host.kids_mode() {
+        ) + 10.0;
+    } else if host.kids_mode() && badge_x < max_badge_x {
         badge_x += draw_status_pill(
             c,
             pal,
@@ -349,13 +495,13 @@ fn draw_top_bar(
             pick(lang, "Kids Mode", "儿童模式"),
             pal.raised,
             pal.accent_ink,
-        ) + 12.0;
+        ) + 10.0;
     }
-    if state.status.active_downloads > 0 {
+    if state.status.active_downloads > 0 && badge_x < max_badge_x {
         let dl_txt = if lang.is_zh() {
             format!("下载中 ({})", state.status.active_downloads)
         } else {
-            format!("Downloading ({})", state.status.active_downloads)
+            format!("DL ({})", state.status.active_downloads)
         };
         badge_x += draw_status_pill(
             c,
@@ -367,13 +513,15 @@ fn draw_top_bar(
             &dl_txt,
             pal.raised,
             pal.accent_ink,
-        ) + 12.0;
+        ) + 10.0;
     }
-    if let Some(np) = &state.status.now_playing {
+    if let Some(np) = &state.status.now_playing
+        && badge_x + 110.0 < max_badge_x
+    {
         let np_txt = fonts.fit_ellipsis(
             &format!("NOW · {}", np.title),
-            c.s(220.0),
-            c.s(20.0),
+            c.s((max_badge_x - badge_x - 24.0).max(90.0)),
+            c.font(TypeRole::Badge),
             Weight::Regular,
         );
         let _ = draw_status_pill(
@@ -390,13 +538,13 @@ fn draw_top_bar(
     }
 
     // Top-right: Battery + Percentage + Network + Volume
-    let mut rx = c.w - 36.0;
+    let mut rx = c.w - 32.0;
 
-    // Battery icon (38 x 20 units) — pure ShapeAtlas quads
-    let bat_w = 38.0;
-    let bat_h = 20.0;
-    let bat_y = top_y + 5.0;
-    rx -= bat_w + 4.0;
+    // Battery icon (44 × 24 units) — pure ShapeAtlas quads
+    let bat_w = 44.0;
+    let bat_h = 24.0;
+    let bat_y = top_y + 6.0;
+    rx -= bat_w + 5.0;
     let pct = state.status.battery_percent.unwrap_or(100);
     let bat_col = if pct <= 15 && !state.status.battery_charging {
         pal.warning
@@ -409,24 +557,23 @@ fn draw_top_bar(
     shapes.panel(
         bat_rect,
         Corners::Rounded,
-        c.s(4.0),
+        c.s(5.0),
         pal.ground,
         Some((bat_col, c.px(2.0))),
     );
-    // Battery terminal nub
     shapes.rounded_rect(
-        c.rect(rx + bat_w + 1.0, bat_y + 5.5, 4.0, 9.0),
+        c.rect(rx + bat_w + 1.0, bat_y + 6.5, 4.5, 11.0),
         c.s(2.0),
         bat_col,
     );
-    // Inner charge fill
     let fill_w = ((bat_w - 8.0) * (pct as f32 / 100.0)).max(2.0);
     shapes.rounded_rect(
         c.rect(rx + 4.0, bat_y + 4.0, fill_w, bat_h - 8.0),
-        c.s(2.0),
+        c.s(2.5),
         bat_col,
     );
 
+    let stat_px = c.font(TypeRole::TopStatus);
     if state.profile.battery_percent {
         rx -= 10.0;
         let pct_str = if state.status.battery_charging {
@@ -434,16 +581,15 @@ fn draw_top_bar(
         } else {
             format!("{pct}%")
         };
-        let sz = c.s(24.0);
         fonts.draw_right(
             &pct_str,
             c.x(rx),
-            c.y(top_y + 2.0),
-            sz,
+            c.y(top_y + 4.0),
+            stat_px,
             Weight::Regular,
             bat_col,
         );
-        rx -= fonts.measure(&pct_str, sz, Weight::Regular) / c.scale + 18.0;
+        rx -= fonts.measure(&pct_str, stat_px, Weight::Regular) / c.scale + 18.0;
     } else {
         rx -= 18.0;
     }
@@ -457,18 +603,18 @@ fn draw_top_bar(
         } else {
             1
         };
-        rx -= 24.0;
+        rx -= 26.0;
         for i in 0..3 {
-            let bh = 7.0 + i as f32 * 5.0;
-            let bx = rx + i as f32 * 8.0;
+            let bh = 8.0 + i as f32 * 6.0;
+            let bx = rx + i as f32 * 9.0;
             let by = bat_y + bat_h - bh;
             let col = if i < bars { pal.text_soft } else { pal.track };
-            shapes.rounded_rect(c.rect(bx, by, 5.0, bh), c.s(2.0), col);
+            shapes.rounded_rect(c.rect(bx, by, 5.5, bh), c.s(2.0), col);
         }
         rx -= 16.0;
     } else {
         rx -= 14.0;
-        shapes.circle(c.x(rx + 6.0), c.y(bat_y + bat_h * 0.5), c.s(4.5), pal.track);
+        shapes.circle(c.x(rx + 6.0), c.y(bat_y + bat_h * 0.5), c.s(5.0), pal.track);
         rx -= 14.0;
     }
 
@@ -478,12 +624,11 @@ fn draw_top_bar(
     } else {
         format!("VOL {}", state.status.volume)
     };
-    let vsz = c.s(20.0);
     fonts.draw_right(
         &vol_txt,
         c.x(rx),
         c.y(top_y + 4.0),
-        vsz,
+        stat_px,
         Weight::Regular,
         if state.status.muted {
             pal.warning
@@ -505,12 +650,20 @@ fn draw_status_pill(
     fill: Rgba,
     fg: Rgba,
 ) -> f32 {
-    let sz = c.s(20.0);
+    let sz = c.font(TypeRole::Badge);
     let tw_u = fonts.measure(text, sz, Weight::Regular) / c.scale;
     let pw = tw_u + 24.0;
-    let ph = 28.0;
-    shapes.pill(c.rect(ux, uy, pw, ph), fill, Some((pal.edge, c.px(1.5))));
-    fonts.draw(text, c.x(ux + 12.0), c.y(uy + 4.0), sz, Weight::Regular, fg);
+    let ph = 32.0;
+    let rect = c.rect(ux, uy, pw, ph);
+    shapes.pill(rect, fill, Some((pal.edge, c.px(1.5))));
+    fonts.draw(
+        text,
+        c.x(ux + 12.0),
+        rect.y + (rect.height - sz) * 0.48,
+        sz,
+        Weight::Regular,
+        fg,
+    );
     pw
 }
 
@@ -523,16 +676,17 @@ fn draw_footer(
     shapes: &mut ShapeAtlas,
     lang: Lang,
 ) {
-    let fy = c.h - 48.0;
+    let fy = c.h - 52.0;
     let (a_lbl, b_lbl) = if state.profile.swap_ab {
         ("B", "A")
     } else {
         ("A", "B")
     };
+    let gap = 18.0;
 
     match state.screen {
         Screen::Home => {
-            let mut x = 36.0;
+            let mut x = 32.0;
             x += draw_key_hint(
                 c,
                 pal,
@@ -544,7 +698,7 @@ fn draw_footer(
                 pick(lang, "Menu", "菜单"),
                 true,
                 false,
-            ) + 22.0;
+            ) + gap;
             let next_layout = home_layout_name(lang, state.config.home_layout.next());
             x += draw_key_hint(
                 c,
@@ -557,34 +711,48 @@ fn draw_footer(
                 next_layout,
                 true,
                 false,
-            ) + 22.0;
+            ) + gap;
+            if state.installed_apps_count() > 0 {
+                x += draw_key_hint(
+                    c,
+                    pal,
+                    fonts,
+                    shapes,
+                    x,
+                    fy,
+                    "X",
+                    pick(lang, "Search", "搜索"),
+                    false,
+                    false,
+                ) + gap;
+            }
             if state.setup_mode || host.is_preview() {
                 let back_lbl = if state.setup_mode {
-                    pick(lang, "Setup", "启用引导")
+                    pick(lang, "Setup", "引导")
                 } else {
                     pick(lang, "Exit", "退出")
                 };
                 x += draw_key_hint(c, pal, fonts, shapes, x, fy, b_lbl, back_lbl, false, false)
-                    + 22.0;
+                    + gap;
             }
 
             let open_lbl = pick(lang, "Open", "打开");
             let open_w = measure_key_hint_u(c, fonts, a_lbl, open_lbl, false);
-            let right_start = c.w - 36.0 - open_w;
+            let right_start = c.w - 32.0 - open_w;
 
-            if !state.shelves.is_empty() && right_start - x >= 60.0 {
+            if !state.shelves.is_empty() && right_start - x >= 74.0 {
                 let counter = format!("{} / {}", state.shelf_idx + 1, state.shelves.len());
-                // Prefer exact horizontal center unless left hints push close.
-                let cx = if x + 36.0 < c.w * 0.5 && c.w * 0.5 + 36.0 < right_start {
+                let cx = if x + 44.0 < c.w * 0.5 && c.w * 0.5 + 44.0 < right_start {
                     c.w * 0.5
                 } else {
                     (x + right_start) * 0.5
                 };
+                let act_px = c.font(TypeRole::Action);
                 fonts.draw_centered(
                     &counter,
                     c.x(cx),
-                    c.y(fy + 3.0),
-                    c.s(22.0),
+                    c.y(fy) + (c.s(34.0) - act_px) * 0.48,
+                    act_px,
                     Weight::Regular,
                     pal.text_dim,
                 );
@@ -604,7 +772,7 @@ fn draw_footer(
             );
         }
         Screen::Shelf => {
-            let mut x = 36.0;
+            let mut x = 32.0;
             x += draw_key_hint(
                 c,
                 pal,
@@ -616,11 +784,11 @@ fn draw_footer(
                 pick(lang, "Shelves", "书架"),
                 false,
                 false,
-            ) + 20.0;
+            ) + gap;
             let next_view = shelf_view_name(lang, state.current_shelf_view().next());
             x += draw_key_hint(
                 c, pal, fonts, shapes, x, fy, "START", next_view, true, false,
-            ) + 20.0;
+            ) + gap;
             x += draw_key_hint(
                 c,
                 pal,
@@ -634,7 +802,7 @@ fn draw_footer(
                 false,
             );
 
-            let fav_lbl = pick(lang, "Favorite", "收藏");
+            let fav_lbl = pick(lang, "Fav", "收藏");
             let play_lbl = if state.current_app().is_some_and(|a| a.running) {
                 pick(lang, "Resume", "恢复")
             } else {
@@ -642,19 +810,20 @@ fn draw_footer(
             };
             let play_w = measure_key_hint_u(c, fonts, a_lbl, play_lbl, false);
             let fav_w = measure_key_hint_u(c, fonts, "Y", fav_lbl, false);
-            let play_x = c.w - 36.0 - play_w;
-            let fav_x = play_x - 20.0 - fav_w;
+            let play_x = c.w - 32.0 - play_w;
+            let fav_x = play_x - gap - fav_w;
 
             if let Some(shelf) = state.current_shelf()
-                && fav_x - x >= 54.0
+                && fav_x - x >= 68.0
             {
                 let counter = format!("{} / {}", state.item_idx + 1, shelf.apps.len());
                 let cx = (x + fav_x) * 0.5;
+                let act_px = c.font(TypeRole::Action);
                 fonts.draw_centered(
                     &counter,
                     c.x(cx),
-                    c.y(fy + 3.0),
-                    c.s(22.0),
+                    c.y(fy) + (c.s(34.0) - act_px) * 0.48,
+                    act_px,
                     Weight::Regular,
                     pal.text_dim,
                 );
@@ -675,8 +844,8 @@ fn draw_footer(
 fn draw_home(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     let lang = ctx.state.lang();
     if let Some(warn) = ctx.state.permission_warning.clone() {
-        let bw = (c.w - 160.0).min(800.0);
-        let bh = 220.0;
+        let bw = (c.w - 112.0).min(860.0);
+        let bh = 250.0;
         let bx = (c.w - bw) * 0.5;
         let by = (c.h - bh) * 0.48;
         let box_rect = c.rect(bx, by, bw, bh);
@@ -690,20 +859,22 @@ fn draw_home(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         ctx.fonts.draw_centered(
             pick(lang, "Permission Needed", "需要应用权限"),
             c.x(c.w * 0.5),
-            c.y(by + 36.0),
-            c.s(34.0),
+            c.y(by + 34.0),
+            c.font(TypeRole::ScreenTitle),
             Weight::Bold,
             pal.warning,
         );
+        let body_px = c.font(TypeRole::Body);
+        let body_u = c.font_u(TypeRole::Body);
         let lines = ctx
             .fonts
-            .wrap_lines(&warn, c.s(bw - 80.0), c.s(24.0), Weight::Regular);
+            .wrap_lines(&warn, c.s(bw - 72.0), body_px, Weight::Regular);
         for (i, line) in lines.iter().enumerate() {
             ctx.fonts.draw_centered(
                 line,
                 c.x(c.w * 0.5),
-                c.y(by + 92.0 + i as f32 * 34.0),
-                c.s(24.0),
+                c.y(by + 104.0 + i as f32 * (body_u + 10.0)),
+                body_px,
                 Weight::Regular,
                 pal.text_soft,
             );
@@ -715,20 +886,20 @@ fn draw_home(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         ctx.fonts.draw_centered(
             pick(lang, "No apps installed yet", "暂未安装应用"),
             c.x(c.w * 0.5),
-            c.y(c.h * 0.44),
-            c.s(36.0),
+            c.y(c.h * 0.42),
+            c.font(TypeRole::ScreenTitle),
             Weight::Bold,
             pal.text_soft,
         );
         ctx.fonts.draw_centered(
             pick(
                 lang,
-                "Press SELECT > System > Gizlet Store to install games and apps.",
-                "按 SELECT > 系统 > 质子商店 安装游戏与应用。",
+                "Press SELECT > Tools > Store Picks to discover apps & games.",
+                "按 SELECT > 工具 > 商店精选 发现更多游戏与应用。",
             ),
             c.x(c.w * 0.5),
             c.y(c.h * 0.52),
-            c.s(24.0),
+            c.font(TypeRole::Body),
             Weight::Regular,
             pal.text_dim,
         );
@@ -750,53 +921,54 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     let shelf = ctx.state.shelves[idx].clone();
     let sys_mark = pal.system_mark(shelf.color);
 
-    // Constrain hero composition horizontally on ultra-wide windows, and center vertically
-    // between top bar and dock so 720x720 (1:1) and 1280x720 (16:9) both balance cleanly.
-    let dock_y = c.h - 216.0;
+    let dock_y = c.h - 224.0;
     let hero_zone_top = 74.0;
     let hero_zone_h = (dock_y - hero_zone_top).max(360.0);
     let hero_cy = hero_zone_top + hero_zone_h * 0.48;
 
     let content_w = c.w.min(1180.0);
     let content_x0 = (c.w - content_w) * 0.5;
-    let left_x = content_x0 + 84.0;
+    let left_x = content_x0 + 76.0;
 
     let title = shelf.short_name(zh);
-    let title_sz = if title.chars().count() > 8 {
-        56.0
+    let title_role = if title.chars().count() > 8 {
+        TypeRole::HeroTitleLong
     } else {
-        72.0
+        TypeRole::HeroTitle
     };
+    let title_u = c.font_u(title_role);
     let has_subtitle = shelf.full_name(zh) != title;
-    let left_block_h = title_sz + 14.0 + if has_subtitle { 38.0 } else { 0.0 } + 52.0 + 46.0;
+    let sub_u = c.font_u(TypeRole::Body);
+    let cnt_u = c.font_u(TypeRole::SectionHead);
+    let left_block_h =
+        title_u + 14.0 + if has_subtitle { sub_u + 14.0 } else { 0.0 } + cnt_u + 24.0 + 52.0;
     let title_y = hero_cy - left_block_h * 0.5;
 
-    // Signature system accent rule above title
     ctx.shapes
-        .pill(c.rect(left_x, title_y - 24.0, 56.0, 7.0), sys_mark, None);
+        .pill(c.rect(left_x, title_y - 24.0, 62.0, 8.0), sys_mark, None);
 
     ctx.fonts.draw_marquee(
         title,
         c.x(left_x),
         c.y(title_y),
-        c.s(content_w * 0.44),
-        c.s(title_sz),
+        c.s(content_w * 0.45),
+        c.font(title_role),
         Weight::Bold,
         pal.text,
         ctx.state.focus_age,
     );
 
-    let mut meta_y = title_y + title_sz + 14.0;
+    let mut meta_y = title_y + title_u + 14.0;
     if has_subtitle {
         ctx.fonts.draw(
             shelf.full_name(zh),
             c.x(left_x),
             c.y(meta_y),
-            c.s(26.0),
+            c.font(TypeRole::Body),
             Weight::Regular,
             pal.text_dim,
         );
-        meta_y += 38.0;
+        meta_y += sub_u + 14.0;
     }
 
     let count_str = item_count(lang, shelf.apps.len(), shelf.key == "apps");
@@ -804,55 +976,54 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         &count_str,
         c.x(left_x),
         c.y(meta_y),
-        c.s(30.0),
+        c.font(TypeRole::SectionHead),
         Weight::Regular,
         pal.text_soft,
     );
 
     // Open CTA pill
-    let cta_y = meta_y + 52.0;
+    let cta_y = meta_y + cnt_u + 24.0;
     let a_glyph = if ctx.state.profile.swap_ab { "B" } else { "A" };
     let cta_txt = if shelf.key == "apps" {
         pick(lang, "Open apps", "打开应用")
     } else {
         pick(lang, "Open games", "打开作品")
     };
-    let cta_w = 56.0 + ctx.fonts.measure(cta_txt, c.s(24.0), Weight::Bold) / c.scale;
-    let cta_rect = c.rect(left_x, cta_y, cta_w, 46.0);
+    let cta_px = c.font(TypeRole::Row);
+    let cta_w = 66.0 + ctx.fonts.measure(cta_txt, cta_px, Weight::Bold) / c.scale;
+    let cta_h = 52.0;
+    let cta_rect = c.rect(left_x, cta_y, cta_w, cta_h);
     ctx.shapes.panel(
         cta_rect,
         ctx.state.config.corners,
-        c.s(23.0),
+        c.s(26.0),
         pal.surface,
         Some((pal.edge, c.px(2.0))),
     );
-    ctx.shapes.pill(
-        c.rect(left_x + 9.0, cta_y + 9.0, 28.0, 28.0),
-        pal.accent,
-        None,
-    );
+    let badge_r = c.rect(left_x + 10.0, cta_y + 9.0, 34.0, 34.0);
+    ctx.shapes.pill(badge_r, pal.accent, None);
+    let badge_px = c.font(TypeRole::Badge);
     ctx.fonts.draw_centered(
         a_glyph,
-        c.x(left_x + 23.0),
-        c.y(cta_y + 13.0),
-        c.s(18.0),
+        badge_r.x + badge_r.width * 0.5,
+        badge_r.y + (badge_r.height - badge_px) * 0.48,
+        badge_px,
         Weight::Bold,
         pal.on_accent,
     );
     ctx.fonts.draw(
         cta_txt,
-        c.x(left_x + 46.0),
-        c.y(cta_y + 10.0),
-        c.s(24.0),
+        c.x(left_x + 54.0),
+        cta_rect.y + (cta_rect.height - cta_px) * 0.48,
+        cta_px,
         Weight::Bold,
         pal.text,
     );
 
     // Right hero animated 256×256 console illustration
     let hero_size = 312.0;
-    let hero_x = content_x0 + content_w - 84.0 - hero_size;
+    let hero_x = content_x0 + content_w - 76.0 - hero_size;
     let hero_y = hero_cy - hero_size * 0.5;
-    // Soft ambient radial floor shadow (1 quad = 4 vertices!)
     ctx.shapes.oval_shadow(
         c.x(hero_x + hero_size * 0.5),
         c.y(hero_y + hero_size - 12.0),
@@ -867,10 +1038,11 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     );
 
     // Bottom 5-icon unframed dock (`DESIGN.md` §11.1)
-    let slot_w = 148.0;
+    let slot_w = 156.0;
     let visible_slots: i32 = 5.min(count as i32);
     let half = visible_slots / 2;
     let center_x = c.w * 0.5;
+    let dock_px = c.font(TypeRole::Action);
 
     for offset in -half..=half {
         let s_idx = ((idx as i32 + offset).rem_euclid(count as i32)) as usize;
@@ -881,13 +1053,13 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         let is_focus = offset == 0;
         let icon_sz = if is_focus {
             match ctx.state.config.highlight {
-                HighlightStyle::Lift => 116.0,
-                HighlightStyle::Bar => 108.0,
-                HighlightStyle::Border => 104.0,
-                HighlightStyle::None => 108.0,
+                HighlightStyle::Lift => 112.0,
+                HighlightStyle::Bar => 104.0,
+                HighlightStyle::Border => 100.0,
+                HighlightStyle::None => 104.0,
             }
         } else {
-            86.0
+            84.0
         };
         let cx = center_x + offset as f32 * slot_w;
         let lift_y = if is_focus && ctx.state.config.highlight == HighlightStyle::Lift {
@@ -896,7 +1068,7 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
             0.0
         };
         let ix = cx - icon_sz * 0.5;
-        let iy = dock_y + (116.0 - icon_sz) * 0.5 + lift_y;
+        let iy = dock_y + (112.0 - icon_sz) * 0.5 + lift_y;
 
         if is_focus {
             match ctx.state.config.highlight {
@@ -929,7 +1101,7 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
                 }
                 HighlightStyle::Bar => {
                     ctx.shapes.pill(
-                        c.rect(cx - 28.0, dock_y + 124.0, 56.0, 7.0),
+                        c.rect(cx - 30.0, dock_y + 118.0, 60.0, 7.0),
                         pal.accent_ink,
                         None,
                     );
@@ -946,26 +1118,20 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         ctx.sprites
             .draw_still(&s.sprite_key, c.rect(ix, iy, icon_sz, icon_sz), tint);
 
-        let lbl = ctx.fonts.fit_ellipsis(
-            s.short_name(zh),
-            c.s(slot_w - 14.0),
-            c.s(20.0),
-            if is_focus {
-                Weight::Bold
-            } else {
-                Weight::Regular
-            },
-        );
+        let wt = if is_focus {
+            Weight::Bold
+        } else {
+            Weight::Regular
+        };
+        let lbl = ctx
+            .fonts
+            .fit_ellipsis(s.short_name(zh), c.s(slot_w - 14.0), dock_px, wt);
         ctx.fonts.draw_centered(
             &lbl,
             c.x(cx),
-            c.y(dock_y + 136.0),
-            c.s(20.0),
-            if is_focus {
-                Weight::Bold
-            } else {
-                Weight::Regular
-            },
+            c.y(dock_y + 132.0),
+            dock_px,
+            wt,
             if is_focus { pal.text } else { pal.text_dim },
         );
     }
@@ -978,14 +1144,13 @@ fn draw_home_gallery(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     let idx = ctx.state.shelf_idx;
     let center_x = c.w * 0.5;
 
-    let hsz = 360.0;
-    let total_block_h = hsz + 120.0;
-    let zone_top = 76.0;
-    let zone_h = (c.h - 140.0).max(total_block_h);
+    let hsz = 352.0;
+    let total_block_h = hsz + 130.0;
+    let zone_top = 74.0;
+    let zone_h = (c.h - 142.0).max(total_block_h);
     let hy = zone_top + (zone_h - total_block_h) * 0.45;
     let neighbor_offset = (c.w * 0.33).clamp(320.0, 420.0);
 
-    // Neighbor sprites (left & right)
     if count > 1 {
         for dir in [-1i32, 1i32] {
             if count == 2 && dir == -1 {
@@ -993,7 +1158,7 @@ fn draw_home_gallery(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
             }
             let n_idx = ((idx as i32 + dir).rem_euclid(count as i32)) as usize;
             let ns = &ctx.state.shelves[n_idx];
-            let nsz = 196.0;
+            let nsz = 192.0;
             let nx = center_x + dir as f32 * neighbor_offset - nsz * 0.5;
             let ny = hy + (hsz - nsz) * 0.5;
             ctx.sprites.draw_still(
@@ -1005,14 +1170,13 @@ fn draw_home_gallery(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
                 ns.short_name(zh),
                 c.x(nx + nsz * 0.5),
                 c.y(ny + nsz + 18.0),
-                c.s(24.0),
+                c.font(TypeRole::Action),
                 Weight::Regular,
                 pal.text_dim,
             );
         }
     }
 
-    // Center hero animated sprite (360u)
     let shelf = ctx.state.shelves[idx].clone();
     let hx = center_x - hsz * 0.5;
     match ctx.state.config.highlight {
@@ -1045,7 +1209,7 @@ fn draw_home_gallery(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         }
         HighlightStyle::Bar => {
             ctx.shapes.pill(
-                c.rect(center_x - 42.0, hy + hsz + 12.0, 84.0, 8.0),
+                c.rect(center_x - 42.0, hy + hsz + 10.0, 84.0, 8.0),
                 pal.accent_ink,
                 None,
             );
@@ -1062,8 +1226,8 @@ fn draw_home_gallery(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     ctx.fonts.draw_centered(
         shelf.full_name(zh),
         c.x(center_x),
-        c.y(hy + hsz + 34.0),
-        c.s(42.0),
+        c.y(hy + hsz + 32.0),
+        c.font(TypeRole::ScreenTitle),
         Weight::Bold,
         pal.text,
     );
@@ -1072,7 +1236,7 @@ fn draw_home_gallery(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         &cnt,
         c.x(center_x),
         c.y(hy + hsz + 88.0),
-        c.s(26.0),
+        c.font(TypeRole::Body),
         Weight::Regular,
         pal.text_soft,
     );
@@ -1087,7 +1251,7 @@ fn draw_home_grid(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     let total_rows = count.div_ceil(cols);
 
     let cell_w = rule.still_size + 36.0;
-    let cell_h = rule.still_size + 52.0;
+    let cell_h = rule.still_size + 56.0;
     let focus_row = ctx.state.shelf_idx / cols;
     let target_scroll = if focus_row >= rule.rows_visible {
         ((focus_row - rule.rows_visible + 1) as f32) * (cell_h + rule.gap)
@@ -1096,8 +1260,8 @@ fn draw_home_grid(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     };
     ctx.state.anim_home_scroll = damp(ctx.state.anim_home_scroll, target_scroll, 14.0, ctx.dt);
 
-    let area_top = 86.0;
-    let area_h = c.h - 210.0;
+    let area_top = 84.0;
+    let area_h = c.h - 216.0;
     let content_h = (total_rows.min(rule.rows_visible) as f32) * cell_h
         + (total_rows.min(rule.rows_visible).saturating_sub(1) as f32) * rule.gap;
     let start_y = area_top + ((area_h - content_h) * 0.5).max(0.0);
@@ -1115,6 +1279,7 @@ fn draw_home_grid(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         }
     }
 
+    let lbl_px = (rule.label_size * c.scale).round().max(16.0);
     for i in 0..count {
         let r = i / cols;
         let col = i % cols;
@@ -1207,7 +1372,7 @@ fn draw_home_grid(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         }
 
         let sx = ux + (cell_w - s_size) * 0.5;
-        let sy = uy + 8.0 + (rule.still_size - s_size) * 0.5;
+        let sy = uy + 6.0 + (rule.still_size - s_size) * 0.5;
         let srect = c.rect(sx, sy, s_size, s_size);
         if is_focus {
             ctx.sprites
@@ -1217,26 +1382,20 @@ fn draw_home_grid(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
                 .draw_still(&shelf.sprite_key, srect, Rgba::rgba(255, 255, 255, 180));
         }
 
-        let lbl = ctx.fonts.fit_ellipsis(
-            shelf.short_name(zh),
-            c.s(cell_w - 14.0),
-            c.s(rule.label_size),
-            if is_focus {
-                Weight::Bold
-            } else {
-                Weight::Regular
-            },
-        );
+        let wt = if is_focus {
+            Weight::Bold
+        } else {
+            Weight::Regular
+        };
+        let lbl = ctx
+            .fonts
+            .fit_ellipsis(shelf.short_name(zh), c.s(cell_w - 14.0), lbl_px, wt);
         ctx.fonts.draw_centered(
             &lbl,
             c.x(ux + cell_w * 0.5),
-            c.y(uy + rule.still_size + 12.0),
-            c.s(rule.label_size),
-            if is_focus {
-                Weight::Bold
-            } else {
-                Weight::Regular
-            },
+            c.y(uy + rule.still_size + 10.0),
+            lbl_px,
+            wt,
             if is_focus { pal.text } else { pal.text_soft },
         );
     }
@@ -1247,7 +1406,6 @@ fn draw_home_grid(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         }
     }
 
-    // Selected shelf caption bar above footer
     let cur = &ctx.state.shelves[ctx.state.shelf_idx];
     let summary = format!(
         "{}  ·  {}",
@@ -1256,9 +1414,9 @@ fn draw_home_grid(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     );
     ctx.fonts.draw(
         &summary,
-        c.x(48.0),
-        c.y(c.h - 102.0),
-        c.s(28.0),
+        c.x(40.0),
+        c.y(c.h - 108.0),
+        c.font(TypeRole::Row),
         Weight::Bold,
         pal.text,
     );
@@ -1276,27 +1434,32 @@ fn draw_shelf(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     let zh = lang.is_zh();
     let sys_mark = pal.system_mark(shelf.color);
 
-    // Shelf header bar: small still sprite + full shelf name + item count
-    let hy = 68.0;
+    let hy = 66.0;
     ctx.sprites.draw_still(
         &shelf.sprite_key,
-        c.rect(36.0, hy - 4.0, 44.0, 44.0),
+        c.rect(32.0, hy - 2.0, 48.0, 48.0),
         Rgba::rgb(255, 255, 255),
     );
+    let head_px = c.font(TypeRole::ScreenTitle);
     ctx.fonts.draw(
         shelf.full_name(zh),
         c.x(92.0),
         c.y(hy),
-        c.s(34.0),
+        head_px,
         Weight::Bold,
         pal.text,
     );
     let title_w_u = ctx
         .fonts
-        .measure(shelf.full_name(zh), c.s(34.0), Weight::Bold)
+        .measure(shelf.full_name(zh), head_px, Weight::Bold)
         / c.scale;
     ctx.shapes.pill(
-        c.rect(92.0, hy + 40.0, title_w_u.min(180.0), 5.0),
+        c.rect(
+            92.0,
+            hy + c.font_u(TypeRole::ScreenTitle) + 4.0,
+            title_w_u.min(180.0),
+            6.0,
+        ),
         sys_mark,
         None,
     );
@@ -1304,9 +1467,9 @@ fn draw_shelf(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     let count_str = item_count(lang, shelf.apps.len(), shelf.key == "apps");
     ctx.fonts.draw_right(
         &count_str,
-        c.x(c.w - 36.0),
-        c.y(hy + 6.0),
-        c.s(24.0),
+        c.x(c.w - 32.0),
+        c.y(hy + 10.0),
+        c.font(TypeRole::Body),
         Weight::Regular,
         pal.text_dim,
     );
@@ -1328,7 +1491,7 @@ fn draw_shelf_covers(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderC
 
     let center_x = c.w * 0.5;
     let base_w = 248.0;
-    let base_h = 310.0;
+    let base_h = 304.0;
     let focus_scale = match ctx.state.config.highlight {
         HighlightStyle::Lift => 1.15,
         HighlightStyle::Bar => 1.10,
@@ -1336,10 +1499,9 @@ fn draw_shelf_covers(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderC
         HighlightStyle::None => 1.10,
     };
     let stride = if c.w >= 1240.0 { 302.0 } else { 286.0 };
-    let title_y = c.h - 178.0;
-    let row_cy = 128.0 + (title_y - 128.0) * 0.46;
+    let title_y = c.h - 186.0;
+    let row_cy = 132.0 + (title_y - 132.0) * 0.46;
 
-    // Draw outer cards first, then focused card last so shadows/rings sit cleanly on top.
     let mut order: Vec<usize> = (0..count).collect();
     order.sort_by_key(|&i| {
         let d = (i as f32 - ctx.state.anim_item_pos).abs();
@@ -1357,7 +1519,6 @@ fn draw_shelf_covers(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderC
         let cw = base_w * sc;
         let ch = base_h * sc;
         let cx = center_x + delta * stride;
-        // Skip cards completely outside horizontal viewport (`kb/gizlet/raylib-perf.html` §04.1).
         if cx + cw * 0.5 < -16.0 || cx - cw * 0.5 > c.w + 16.0 {
             continue;
         }
@@ -1426,23 +1587,22 @@ fn draw_shelf_covers(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderC
         );
     }
 
-    // Focused game title, favorite heart, and metadata line below carousel
     let app = &shelf.apps[ctx.state.item_idx];
     let title = app.display_name(zh);
     let is_fav = ctx.state.config.favorites.contains(&app.id) && shelf.key != "favorites";
-    let title_sz = c.s(42.0);
-    let max_title_w = c.s(c.w - 160.0);
+    let title_sz = c.font(TypeRole::ScreenTitle);
+    let max_title_w = c.s(c.w - 140.0);
     let meas_w = ctx
         .fonts
         .measure(title, title_sz, Weight::Bold)
         .min(max_title_w);
-    let heart_pad = if is_fav { c.s(36.0) } else { 0.0 };
+    let heart_pad = if is_fav { c.s(38.0) } else { 0.0 };
     let start_x = c.x(center_x) - (meas_w + heart_pad) * 0.5;
     if is_fav {
         ctx.shapes.heart(
-            start_x + c.s(14.0),
-            c.y(title_y + 22.0),
-            c.s(26.0),
+            start_x + c.s(15.0),
+            c.y(title_y + 24.0),
+            c.s(28.0),
             pal.favorite,
         );
     }
@@ -1474,8 +1634,8 @@ fn draw_shelf_covers(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderC
     ctx.fonts.draw_centered(
         &sub,
         c.x(center_x),
-        c.y(title_y + 52.0),
-        c.s(24.0),
+        c.y(title_y + 56.0),
+        c.font(TypeRole::Body),
         Weight::Regular,
         pal.text_dim,
     );
@@ -1490,12 +1650,12 @@ fn draw_shelf_grid(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
     }
 
     let cols = shelf_grid_cols(c.w);
-    let margin_x = 48.0;
-    let gap = 22.0;
+    let margin_x = 44.0;
+    let gap = 20.0;
     let card_w = (c.w - margin_x * 2.0 - gap * (cols as f32 - 1.0)) / cols as f32;
-    let area_top = 132.0;
-    let area_h = c.h - 270.0;
-    let card_h = (card_w * 1.04).min((area_h - gap) * 0.54);
+    let area_top = 134.0;
+    let area_h = c.h - 284.0;
+    let card_h = (card_w * 1.02).min((area_h - gap) * 0.54);
 
     let focus_row = ctx.state.item_idx / cols;
     let row_step = card_h + gap;
@@ -1592,10 +1752,10 @@ fn draw_shelf_grid(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
     let now = unix_now();
     ctx.fonts.draw_marquee(
         app.display_name(zh),
-        c.x(48.0),
-        c.y(c.h - 122.0),
-        c.s(c.w - 96.0),
-        c.s(32.0),
+        c.x(44.0),
+        c.y(c.h - 134.0),
+        c.s(c.w - 88.0),
+        c.font(TypeRole::SectionHead),
         Weight::Bold,
         pal.text,
         ctx.state.focus_age,
@@ -1608,9 +1768,9 @@ fn draw_shelf_grid(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
     );
     ctx.fonts.draw(
         &sub,
-        c.x(48.0),
-        c.y(c.h - 84.0),
-        c.s(22.0),
+        c.x(44.0),
+        c.y(c.h - 92.0),
+        c.font(TypeRole::Body),
         Weight::Regular,
         pal.text_dim,
     );
@@ -1624,17 +1784,17 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         return;
     }
 
-    // Two-column split (`DESIGN.md` §11.39): left scrollable list, right large preview card.
-    let list_x = 40.0;
-    let list_w = (c.w * 0.54).min(680.0);
+    let list_x = 36.0;
+    let list_w = (c.w * 0.56).min(700.0);
     let top_y = 138.0;
-    let row_h = 56.0;
-    let visible_rows = ((c.h - 216.0) / row_h).floor().max(4.0) as usize;
+    let row_h = 62.0;
+    let visible_rows = ((c.h - 210.0) / row_h).floor().max(4.0) as usize;
     let scroll_first = if ctx.state.item_idx >= visible_rows {
         ctx.state.item_idx - visible_rows + 1
     } else {
         0
     };
+    let row_px = c.font(TypeRole::Row);
 
     for slot in 0..visible_rows {
         let i = scroll_first + slot;
@@ -1664,16 +1824,16 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         let mut tx = list_x + 18.0;
         if ctx.state.config.favorites.contains(&app.id) {
             ctx.shapes.heart(
-                c.x(tx + 8.0),
+                c.x(tx + 9.0),
                 c.y(ry + (row_h - 6.0) * 0.5),
-                c.s(18.0),
+                c.s(20.0),
                 if is_focus {
                     pal.on_accent
                 } else {
                     pal.favorite
                 },
             );
-            tx += 26.0;
+            tx += 28.0;
         }
 
         let badge_w = if app.has_update || app.running {
@@ -1683,36 +1843,29 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         };
         let max_w = c.s(list_x + list_w - tx - badge_w);
         let name = app.display_name(zh);
+        let text_y = row_rect.y + (row_rect.height - row_px) * 0.48;
         if is_focus {
             ctx.fonts.draw_marquee(
                 name,
                 c.x(tx),
-                c.y(ry + 11.0),
+                text_y,
                 max_w,
-                c.s(26.0),
+                row_px,
                 Weight::Bold,
                 fg,
                 ctx.state.focus_age,
             );
         } else {
-            let fitted = ctx
-                .fonts
-                .fit_ellipsis(name, max_w, c.s(26.0), Weight::Regular);
-            ctx.fonts.draw(
-                &fitted,
-                c.x(tx),
-                c.y(ry + 11.0),
-                c.s(26.0),
-                Weight::Regular,
-                fg,
-            );
+            let fitted = ctx.fonts.fit_ellipsis(name, max_w, row_px, Weight::Regular);
+            ctx.fonts
+                .draw(&fitted, c.x(tx), text_y, row_px, Weight::Regular, fg);
         }
 
         if app.running {
             ctx.shapes.play_tri(
                 c.x(list_x + list_w - 22.0),
                 c.y(ry + (row_h - 6.0) * 0.5),
-                c.s(16.0),
+                c.s(18.0),
                 if is_focus {
                     pal.on_accent
                 } else {
@@ -1723,7 +1876,7 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
             ctx.shapes.circle(
                 c.x(list_x + list_w - 22.0),
                 c.y(ry + (row_h - 6.0) * 0.5),
-                c.s(5.5),
+                c.s(6.0),
                 if is_focus {
                     pal.on_accent
                 } else {
@@ -1733,14 +1886,13 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         }
     }
 
-    // Right preview panel (vertically centered in the list area on tall 1:1 screens)
-    let right_x = list_x + list_w + 36.0;
-    let right_w = (c.w - right_x - 40.0).max(200.0);
-    let card_sz = right_w.min(310.0);
+    let right_x = list_x + list_w + 32.0;
+    let right_w = (c.w - right_x - 36.0).max(200.0);
+    let card_sz = right_w.min(308.0);
     let card_h = card_sz * 1.06;
     let card_x = right_x + (right_w - card_sz) * 0.5;
-    let avail_h = (c.h - top_y - 84.0).max(card_h + 74.0);
-    let card_y = top_y + ((avail_h - (card_h + 70.0)) * 0.35).max(4.0);
+    let avail_h = (c.h - top_y - 84.0).max(card_h + 84.0);
+    let card_y = top_y + ((avail_h - (card_h + 82.0)) * 0.35).max(4.0);
     let app = &shelf.apps[ctx.state.item_idx];
     let card_rect = c.rect(card_x, card_y, card_sz, card_h);
     ctx.shapes.soft_shadow(
@@ -1768,7 +1920,7 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
     );
 
     let now = unix_now();
-    let info_y = card_y + card_h + 22.0;
+    let info_y = card_y + card_h + 20.0;
     ctx.fonts.draw_centered(
         &format!(
             "{}  ·  v{}",
@@ -1777,22 +1929,20 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         ),
         c.x(right_x + right_w * 0.5),
         c.y(info_y),
-        c.s(22.0),
+        c.font(TypeRole::Body),
         Weight::Bold,
         pal.text_soft,
     );
     ctx.fonts.draw_centered(
         &relative_time(lang, app.last_played_at, now),
         c.x(right_x + right_w * 0.5),
-        c.y(info_y + 32.0),
-        c.s(21.0),
+        c.y(info_y + 36.0),
+        c.font(TypeRole::Action),
         Weight::Regular,
         pal.text_dim,
     );
 }
 
-/// Draws a cover card using pure `ShapeAtlas` quads (ZERO per-card scissor flushes,
-/// ZERO square corner bleed, 1:1 aspect-preserving real app icons!).
 #[allow(clippy::too_many_arguments)]
 fn draw_cover_card(
     c: &Canvas,
@@ -1824,7 +1974,6 @@ fn draw_cover_card(
     };
     let radius = c.s(16.0);
 
-    // Base card shell with crisp 1.5px hairline border baked cleanly in `RL_QUADS`.
     shapes.panel(
         rect,
         corners,
@@ -1836,8 +1985,6 @@ fn draw_cover_card(
     let safe_pad = (radius * 0.72).max(c.s(8.0));
 
     if let Some(icon_tex) = sprites.app_icon(app.icon_path.as_deref()) {
-        // Real installed app icon: keep 1:1 aspect ratio inside a crisp inset frame so
-        // square icons never stretch or poke past the rounded card corners.
         let src = rl::Rectangle {
             x: 0.0,
             y: 0.0,
@@ -1871,16 +2018,12 @@ fn draw_cover_card(
                 tint.into(),
             );
         }
-        // Dark lower caption band matching the procedural cards for consistent shelf rhythm
-        draw_card_title_band(c, pal, app, rect, corners, radius, 0.34, fonts, shapes, zh);
+        draw_card_title_band(c, pal, app, rect, corners, radius, 0.36, fonts, shapes, zh);
     } else {
-        // ZyperOS deterministic procedural cover (`DESIGN.md` §11.1):
-        // All decorative shapes stay strictly within safe_pad so corners NEVER bleed!
         let shape_kind = hash % 3;
         let shape_col = accent2.with_alpha(if dim_toward_ground > 0.0 { 72 } else { 112 });
         match shape_kind {
             0 => {
-                // Inset sunset disc
                 let disc_r = (rect.width * 0.24).min(rect.height * 0.22);
                 shapes.circle(
                     rect.x + rect.width * 0.34,
@@ -1890,7 +2033,6 @@ fn draw_cover_card(
                 );
             }
             1 => {
-                // Two crisp inset horizontal accent pills
                 shapes.rounded_rect(
                     rl::Rectangle {
                         x: rect.x + safe_pad,
@@ -1913,7 +2055,6 @@ fn draw_cover_card(
                 );
             }
             _ => {
-                // Nested geometric rings strictly inside upper area
                 let big_r = (rect.width * 0.23).min(rect.height * 0.21);
                 shapes.circle(
                     rect.x + rect.width * 0.72,
@@ -1930,7 +2071,6 @@ fn draw_cover_card(
             }
         }
 
-        // Faint console watermark in top-right safe corner
         let wm_sz = rect.width * 0.42;
         sprites.draw_still(
             &shelf.sprite_key,
@@ -1943,10 +2083,9 @@ fn draw_cover_card(
             Rgba::rgba(255, 255, 255, 118),
         );
 
-        draw_card_title_band(c, pal, app, rect, corners, radius, 0.45, fonts, shapes, zh);
+        draw_card_title_band(c, pal, app, rect, corners, radius, 0.46, fonts, shapes, zh);
     }
 
-    // One-shot feathered focus sheen sweep (4 vertices, zero scissor!)
     if is_focus && sheen_t < 1.0 {
         let inset = safe_pad;
         let inner_w = (rect.width - inset * 2.0).max(1.0);
@@ -1964,7 +2103,6 @@ fn draw_cover_card(
         );
     }
 
-    // Art badges at top-left (`DESIGN.md` §11.1 `artbadge`): 12 vertices per badge!
     let badge_d = (rect.width * 0.15).clamp(20.0, 36.0);
     let mut bx = rect.x + badge_d * 0.5 + rect.width * 0.055;
     let by = rect.y + badge_d * 0.5 + rect.width * 0.055;
@@ -2009,12 +2147,12 @@ fn draw_card_title_band(
         band_rect,
         corners,
         (radius - inset).max(0.0),
-        Rgba::rgba(14, 16, 15, 206),
+        Rgba::rgba(14, 16, 15, 210),
         None,
     );
 
-    let pad_x = rect.width * 0.09;
-    let title_sz = (rect.width * 0.132).clamp(15.0, 32.0);
+    let pad_x = rect.width * 0.085;
+    let title_sz = (rect.width * 0.148).clamp(18.0, 34.0);
     let max_lines = if height_frac < 0.40 { 2 } else { 3 };
     let lines = fonts.wrap_lines(
         app.display_name(zh),
@@ -2059,7 +2197,9 @@ fn draw_badge_disc(shapes: &mut ShapeAtlas, cx: f32, cy: f32, diam: f32, pal: &P
 }
 
 // ---------------------------------------------------------------------------
-// Modals: Setup Guide, 5-Tab Menu, Live Dual Theme Preview, App Details, Welcome, Licenses
+// Modals: Setup Guide, Welcome + QR, Search, Shelf Manager, 6-Tab Menu,
+// Theme Editor, Store Picks, Files, Saves, Storage, Downloads, Services,
+// Permissions, App Details, Licenses
 // ---------------------------------------------------------------------------
 
 fn draw_setup_guide_modal(
@@ -2071,36 +2211,25 @@ fn draw_setup_guide_modal(
     shapes: &mut ShapeAtlas,
 ) {
     let lang = state.lang();
-    let mw = (c.w - 112.0).min(880.0);
-    let mh = (c.h - 108.0).min(620.0);
-    let mx = (c.w - mw) * 0.5;
-    let my = (c.h - mh) * 0.5;
-    let panel = c.rect(mx, my, mw, mh);
-
-    let modal_r = match state.config.corners {
-        Corners::Square => 0.0,
-        Corners::Rounded => c.s(24.0),
-    };
-    shapes.scrim_around(c.screen_w, c.screen_h, panel, modal_r, pal.scrim_menu);
-    shapes.soft_shadow(panel, state.config.corners, c.s(24.0), c.s(16.0), pal.dark);
-    shapes.panel(
-        panel,
+    let f = draw_modal_shell(
+        c,
+        pal,
         state.config.corners,
-        c.s(24.0),
-        pal.surface,
-        Some((pal.edge, c.px(2.5))),
+        shapes,
+        (c.w - 64.0).min(944.0),
+        (c.h - 84.0).min(656.0),
     );
 
     shapes.pill(
-        c.rect(mx + 36.0, my + 28.0, 68.0, 8.0),
+        c.rect(f.mx + 32.0, f.my + 24.0, 68.0, 8.0),
         pal.accent_ink,
         None,
     );
     fonts.draw(
         pick(lang, "Enable Shelf Launcher", "启用书架启动器"),
-        c.x(mx + 36.0),
-        c.y(my + 48.0),
-        c.s(38.0),
+        c.x(f.mx + 32.0),
+        c.y(f.my + 42.0),
+        c.font(TypeRole::ScreenTitle),
         Weight::Bold,
         pal.text,
     );
@@ -2110,30 +2239,31 @@ fn draw_setup_guide_modal(
             "Opened directly without Gizlet OS host launcher permissions",
             "当前以普通应用方式打开，尚未接入质子 OS 主屏代理",
         ),
-        c.x(mx + 36.0),
-        c.y(my + 96.0),
-        c.s(22.0),
+        c.x(f.mx + 32.0),
+        c.y(f.my + 96.0),
+        c.font(TypeRole::Body),
         Weight::Bold,
         pal.accent_ink,
     );
 
-    let card_y = my + 140.0;
-    let card_h = mh - 236.0;
+    let card_y = f.my + 140.0;
+    let card_h = f.mh - 236.0;
     shapes.panel(
-        c.rect(mx + 36.0, card_y, mw - 72.0, card_h),
+        c.rect(f.mx + 32.0, card_y, f.mw - 64.0, card_h),
         state.config.corners,
         c.s(16.0),
         pal.ground,
         Some((pal.edge, c.px(1.5))),
     );
 
-    let mut ty = card_y + 20.0;
-    let wrap_w = c.s(mw - 120.0);
+    let mut ty = card_y + 18.0;
+    let wrap_w = c.s(f.mw - 104.0);
+    let body_px = c.font(TypeRole::Body);
+    let body_u = c.font_u(TypeRole::Body);
     let lines = i18n::setup_guide_lines(lang, connect_error);
     for (idx, para) in lines.iter().enumerate() {
         let is_step = (2..=4).contains(&idx);
         let is_err = idx >= 6;
-        let sz = if is_step { 23.0 } else { 21.0 };
         let col = if is_err {
             pal.warning
         } else if is_step {
@@ -2146,14 +2276,14 @@ fn draw_setup_guide_modal(
         } else {
             Weight::Regular
         };
-        for line in fonts.wrap_lines(para, wrap_w, c.s(sz), wt) {
-            if ty + sz > card_y + card_h - 14.0 {
+        for line in fonts.wrap_lines(para, wrap_w, body_px, wt) {
+            if ty + body_u > card_y + card_h - 10.0 {
                 break;
             }
-            fonts.draw(&line, c.x(mx + 58.0), c.y(ty), c.s(sz), wt, col);
-            ty += sz + 7.0;
+            fonts.draw(&line, c.x(f.mx + 52.0), c.y(ty), body_px, wt, col);
+            ty += body_u + 8.0;
         }
-        ty += if is_step { 4.0 } else { 8.0 };
+        ty += if is_step { 5.0 } else { 10.0 };
     }
 
     let (a_g, b_g) = if state.profile.swap_ab {
@@ -2161,49 +2291,603 @@ fn draw_setup_guide_modal(
     } else {
         ("A", "B")
     };
-    let btn_y = my + mh - 76.0;
-    let btn_h = 48.0;
+    let btn_y = f.my + f.mh - 78.0;
+    let btn_h = 54.0;
+    let btn_px = c.font(TypeRole::Row);
 
-    // Left secondary button: Return cleanly to built-in Launcher
     let back_txt = format!(
         "({b_g})  {}",
         pick(lang, "Return to Launcher", "返回系统主屏")
     );
-    let back_w = (fonts.measure(&back_txt, c.s(22.0), Weight::Bold) / c.scale + 44.0).max(220.0);
-    let back_rect = c.rect(mx + 36.0, btn_y, back_w, btn_h);
+    let back_w = (fonts.measure(&back_txt, btn_px, Weight::Bold) / c.scale + 44.0).max(240.0);
+    let back_rect = c.rect(f.mx + 32.0, btn_y, back_w, btn_h);
     shapes.panel(
         back_rect,
         state.config.corners,
-        c.s(24.0),
+        c.s(27.0),
         pal.raised,
         Some((pal.edge, c.px(2.0))),
     );
     fonts.draw_centered(
         &back_txt,
         back_rect.x + back_rect.width * 0.5,
-        back_rect.y + c.s(12.0),
-        c.s(22.0),
+        back_rect.y + (back_rect.height - btn_px) * 0.48,
+        btn_px,
         Weight::Bold,
         pal.text,
     );
 
-    // Right primary CTA: Try Interactive Demo right here
     let demo_txt = format!(
         "({a_g})  {}",
         pick(lang, "Try Interactive Demo", "体验演示模式")
     );
-    let demo_w = (fonts.measure(&demo_txt, c.s(22.0), Weight::Bold) / c.scale + 48.0).max(248.0);
-    let demo_rect = c.rect(mx + mw - 36.0 - demo_w, btn_y, demo_w, btn_h);
-    shapes.panel(demo_rect, state.config.corners, c.s(24.0), pal.accent, None);
+    let demo_w = (fonts.measure(&demo_txt, btn_px, Weight::Bold) / c.scale + 48.0).max(268.0);
+    let demo_rect = c.rect(f.mx + f.mw - 32.0 - demo_w, btn_y, demo_w, btn_h);
+    shapes.panel(demo_rect, state.config.corners, c.s(27.0), pal.accent, None);
     fonts.draw_centered(
         &demo_txt,
         demo_rect.x + demo_rect.width * 0.5,
-        demo_rect.y + c.s(12.0),
-        c.s(22.0),
+        demo_rect.y + (demo_rect.height - btn_px) * 0.48,
+        btn_px,
         Weight::Bold,
         pal.on_accent,
     );
 }
+
+#[allow(clippy::too_many_arguments)]
+fn draw_welcome_modal(
+    c: &Canvas,
+    pal: &Palette,
+    state: &AppState,
+    fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
+    qr: &mut QrCache,
+    sprites: &mut SpriteBank,
+) {
+    let lang = state.lang();
+    let f = draw_modal_shell(
+        c,
+        pal,
+        state.config.corners,
+        shapes,
+        (c.w - 64.0).min(944.0),
+        (c.h - 84.0).min(656.0),
+    );
+
+    shapes.pill(
+        c.rect(f.mx + 32.0, f.my + 24.0, 68.0, 8.0),
+        pal.accent_ink,
+        None,
+    );
+    fonts.draw(
+        pick(lang, "Welcome to Shelf Launcher", "欢迎使用书架启动器"),
+        c.x(f.mx + 32.0),
+        c.y(f.my + 42.0),
+        c.font(TypeRole::ScreenTitle),
+        Weight::Bold,
+        pal.text,
+    );
+    fonts.draw(
+        pick(
+            lang,
+            "Built with ZyperOS's GPL-3.0 Design System & Animated System Art",
+            "基于 ZyperOS 开源 GPL-3.0 设计体系与动画主机像素素材构建",
+        ),
+        c.x(f.mx + 32.0),
+        c.y(f.my + 96.0),
+        c.font(TypeRole::Body),
+        Weight::Bold,
+        pal.accent_ink,
+    );
+
+    let card_y = f.my + 130.0;
+    let card_h = f.mh - 220.0;
+    shapes.panel(
+        c.rect(f.mx + 32.0, card_y, f.mw - 64.0, card_h),
+        state.config.corners,
+        c.s(16.0),
+        pal.ground,
+        Some((pal.edge, c.px(1.5))),
+    );
+
+    // Right QR code card inside content panel (baked single-quad texture = 4 vertices!)
+    let qr_box_w = 212.0;
+    let qr_box_x = f.mx + f.mw - 50.0 - qr_box_w;
+    let qr_box_y = card_y + (card_h - 244.0).max(16.0) * 0.5;
+    shapes.panel(
+        c.rect(qr_box_x, qr_box_y, qr_box_w, 244.0),
+        state.config.corners,
+        c.s(14.0),
+        pal.surface,
+        Some((pal.edge, c.px(1.5))),
+    );
+    let qr_side = 176.0;
+    let qr_rect = c.rect(
+        qr_box_x + (qr_box_w - qr_side) * 0.5,
+        qr_box_y + 16.0,
+        qr_side,
+        qr_side,
+    );
+    if qr.draw("https://zyperos.com", qr_rect) {
+        sprites.record_quad();
+    }
+    fonts.draw_centered(
+        "zyperos.com",
+        c.x(qr_box_x + qr_box_w * 0.5),
+        c.y(qr_box_y + 204.0),
+        c.font(TypeRole::Action),
+        Weight::Bold,
+        pal.accent_ink,
+    );
+
+    // Left text column beside QR
+    let text_w_u = (qr_box_x - (f.mx + 54.0) - 22.0).max(360.0);
+    let wrap_w = c.s(text_w_u);
+    let body_px = c.font(TypeRole::Body);
+    let body_u = c.font_u(TypeRole::Body);
+    let mut ty = card_y + 14.0;
+    for (idx, para) in i18n::welcome_lines(lang).iter().enumerate() {
+        let is_link = idx == 2 || idx == 3;
+        let col = if is_link {
+            pal.accent_ink
+        } else {
+            pal.text_soft
+        };
+        let wt = if is_link {
+            Weight::Bold
+        } else {
+            Weight::Regular
+        };
+        for line in fonts.wrap_lines(para, wrap_w, body_px, wt) {
+            if ty + body_u > card_y + card_h - 8.0 {
+                break;
+            }
+            fonts.draw(&line, c.x(f.mx + 50.0), c.y(ty), body_px, wt, col);
+            ty += body_u + 5.0;
+        }
+        ty += if is_link { 3.0 } else { 7.0 };
+    }
+
+    let a_g = if state.profile.swap_ab { "B" } else { "A" };
+    let cta_lbl = pick(lang, "Get Started", "开始使用");
+    let cta_px = c.font(TypeRole::Row);
+    let cta_txt = format!("({a_g})  {cta_lbl}");
+    let cta_w = (fonts.measure(&cta_txt, cta_px, Weight::Bold) / c.scale + 48.0).max(230.0);
+    let cta_rect = c.rect(f.mx + f.mw - 32.0 - cta_w, f.my + f.mh - 78.0, cta_w, 54.0);
+    shapes.panel(cta_rect, state.config.corners, c.s(27.0), pal.accent, None);
+    fonts.draw_centered(
+        &cta_txt,
+        cta_rect.x + cta_rect.width * 0.5,
+        cta_rect.y + (cta_rect.height - cta_px) * 0.48,
+        cta_px,
+        Weight::Bold,
+        pal.on_accent,
+    );
+
+    let note_txt = pick(
+        lang,
+        "GPL-3.0-only · Scan QR or open Menu > About",
+        "GPL-3.0-only · 扫码访问或在「关于」查看声明",
+    );
+    let note_px = c.font(TypeRole::Action);
+    let note_fit = fonts.fit_ellipsis(note_txt, c.s(f.mw - 84.0 - cta_w), note_px, Weight::Regular);
+    fonts.draw(
+        &note_fit,
+        c.x(f.mx + 32.0),
+        cta_rect.y + (cta_rect.height - note_px) * 0.48,
+        note_px,
+        Weight::Regular,
+        pal.text_dim,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Quick Search & A–Z Filter Modal (`Modal::Search`)
+// ---------------------------------------------------------------------------
+
+fn draw_search_modal(
+    c: &Canvas,
+    pal: &Palette,
+    filter_idx: usize,
+    row: usize,
+    state: &AppState,
+    fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
+) {
+    let lang = state.lang();
+    let zh = lang.is_zh();
+    let f = draw_modal_shell(
+        c,
+        pal,
+        state.config.corners,
+        shapes,
+        (c.w - 64.0).min(944.0),
+        (c.h - 84.0).min(660.0),
+    );
+
+    let matches = state.search_matches(filter_idx);
+    fonts.draw(
+        pick(lang, "Quick Search", "快速检索"),
+        c.x(f.mx + 32.0),
+        c.y(f.my + 22.0),
+        c.font(TypeRole::ScreenTitle),
+        Weight::Bold,
+        pal.text,
+    );
+    let cnt_str = if lang.is_zh() {
+        format!("{} 个匹配", matches.len())
+    } else {
+        format!("{} matches", matches.len())
+    };
+    fonts.draw_right(
+        &cnt_str,
+        c.x(f.mx + f.mw - 32.0),
+        c.y(f.my + 32.0),
+        c.font(TypeRole::Body),
+        Weight::Regular,
+        pal.text_dim,
+    );
+
+    // Sliding 13-slot A–Z letter ribbon (single track bar + active pill = minimal vertices!)
+    let rib_y = f.my + 80.0;
+    let rib_h = 46.0;
+    let rib_x = f.mx + 28.0;
+    let rib_w = f.mw - 56.0;
+    shapes.panel(
+        c.rect(rib_x, rib_y, rib_w, rib_h),
+        state.config.corners,
+        c.s(14.0),
+        pal.ground,
+        Some((pal.edge, c.px(1.5))),
+    );
+
+    let total_f = SEARCH_FILTERS.len();
+    let vis_slots = 13usize;
+    let half = vis_slots / 2;
+    let slot_w = (rib_w - 16.0) / vis_slots as f32;
+    let act_px = c.font(TypeRole::Action);
+    for s in 0..vis_slots {
+        let idx =
+            ((filter_idx as i32 + s as i32 - half as i32).rem_euclid(total_f as i32)) as usize;
+        let is_cur = idx == filter_idx;
+        let sx = rib_x + 8.0 + s as f32 * slot_w;
+        let label = match SEARCH_FILTERS[idx] {
+            "All" => pick(lang, "All", "全部"),
+            "Fav" => pick(lang, "Fav", "收藏"),
+            other => other,
+        };
+        if is_cur {
+            shapes.panel(
+                c.rect(sx + 2.0, rib_y + 4.0, slot_w - 4.0, rib_h - 8.0),
+                state.config.corners,
+                c.s(10.0),
+                pal.accent,
+                None,
+            );
+        }
+        fonts.draw_centered(
+            label,
+            c.x(sx + slot_w * 0.5),
+            c.y(rib_y) + (c.s(rib_h) - act_px) * 0.48,
+            act_px,
+            if is_cur {
+                Weight::Bold
+            } else {
+                Weight::Regular
+            },
+            if is_cur { pal.on_accent } else { pal.text_dim },
+        );
+    }
+
+    // Matching app list
+    let list_y = rib_y + rib_h + 16.0;
+    let row_h = 60.0;
+    let max_vis = ((f.mh - 210.0) / row_h).floor().max(4.0) as usize;
+    if matches.is_empty() {
+        fonts.draw_centered(
+            pick(lang, "No apps match this filter", "该筛选下暂无应用"),
+            c.x(f.mx + f.mw * 0.5),
+            c.y(list_y + 110.0),
+            c.font(TypeRole::SectionHead),
+            Weight::Regular,
+            pal.text_dim,
+        );
+    } else {
+        let sel_idx = row.min(matches.len() - 1);
+        let first = if sel_idx >= max_vis {
+            sel_idx - max_vis + 1
+        } else {
+            0
+        };
+        let row_px = c.font(TypeRole::Row);
+        let meta_px = c.font(TypeRole::Action);
+        for slot in 0..max_vis {
+            let idx = first + slot;
+            let Some(app) = matches.get(idx) else { break };
+            let selected = idx == sel_idx;
+            let ry = list_y + slot as f32 * row_h;
+            let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 6.0);
+            if selected {
+                shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
+            }
+            let fg = if selected {
+                pal.on_accent
+            } else {
+                pal.text_soft
+            };
+            let mut tx = f.mx + 46.0;
+            if state.config.favorites.contains(&app.id) {
+                shapes.heart(
+                    c.x(tx + 9.0),
+                    rrect.y + rrect.height * 0.5,
+                    c.s(20.0),
+                    if selected {
+                        pal.on_accent
+                    } else {
+                        pal.favorite
+                    },
+                );
+                tx += 28.0;
+            }
+            let right_meta = format!(
+                "{} · v{}",
+                platform_label(app.platform.as_deref(), zh),
+                app.version
+            );
+            let right_w = fonts.measure(&right_meta, meta_px, Weight::Regular) / c.scale + 24.0;
+            let max_name_w = c.s((f.mx + f.mw - 46.0 - right_w - tx).max(120.0));
+            let text_y = rrect.y + (rrect.height - row_px) * 0.48;
+            if selected {
+                fonts.draw_marquee(
+                    app.display_name(zh),
+                    c.x(tx),
+                    text_y,
+                    max_name_w,
+                    row_px,
+                    Weight::Bold,
+                    fg,
+                    state.focus_age,
+                );
+            } else {
+                let fit =
+                    fonts.fit_ellipsis(app.display_name(zh), max_name_w, row_px, Weight::Regular);
+                fonts.draw(&fit, c.x(tx), text_y, row_px, Weight::Regular, fg);
+            }
+            fonts.draw_right(
+                &right_meta,
+                c.x(f.mx + f.mw - 46.0),
+                rrect.y + (rrect.height - meta_px) * 0.48,
+                meta_px,
+                Weight::Regular,
+                if selected {
+                    pal.on_accent
+                } else {
+                    pal.text_dim
+                },
+            );
+        }
+    }
+
+    let (a_g, b_g) = if state.profile.swap_ab {
+        ("B", "A")
+    } else {
+        ("A", "B")
+    };
+    let mfy = f.my + f.mh - 52.0;
+    let mut hx = f.mx + 28.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        b_g,
+        pick(lang, "Close", "关闭"),
+        false,
+        false,
+    ) + 18.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        "< >",
+        pick(lang, "Letter", "字母"),
+        true,
+        false,
+    ) + 18.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        "Y",
+        pick(lang, "Fav", "收藏"),
+        false,
+        false,
+    ) + 18.0;
+    let _ = draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        a_g,
+        pick(lang, "Launch", "启动"),
+        false,
+        true,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Shelf Manager Modal (`Modal::ShelfManager`)
+// ---------------------------------------------------------------------------
+
+fn draw_shelf_manager_modal(
+    c: &Canvas,
+    pal: &Palette,
+    row: usize,
+    state: &AppState,
+    fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
+) {
+    let lang = state.lang();
+    let zh = lang.is_zh();
+    let f = draw_modal_shell(
+        c,
+        pal,
+        state.config.corners,
+        shapes,
+        (c.w - 64.0).min(944.0),
+        (c.h - 84.0).min(660.0),
+    );
+
+    fonts.draw(
+        pick(lang, "Manage Shelves", "管理书架排序与显隐"),
+        c.x(f.mx + 32.0),
+        c.y(f.my + 22.0),
+        c.font(TypeRole::ScreenTitle),
+        Weight::Bold,
+        pal.text,
+    );
+    shapes.rect(c.rect(f.mx + 28.0, f.my + 78.0, f.mw - 56.0, 2.0), pal.edge);
+
+    let all = state.all_shelves_for_manager();
+    let list_y = f.my + 92.0;
+    let row_h = 60.0;
+    let max_vis = ((f.mh - 166.0) / row_h).floor().max(4.0) as usize;
+    let sel_idx = row.min(all.len().saturating_sub(1));
+    let first = if sel_idx >= max_vis {
+        sel_idx - max_vis + 1
+    } else {
+        0
+    };
+    let row_px = c.font(TypeRole::Row);
+    let val_px = c.font(TypeRole::Body);
+
+    for slot in 0..max_vis {
+        let idx = first + slot;
+        let Some(shelf) = all.get(idx) else { break };
+        let selected = idx == sel_idx;
+        let hidden = state.config.is_shelf_hidden(&shelf.key);
+        let ry = list_y + slot as f32 * row_h;
+        let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 6.0);
+        if selected {
+            shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
+        }
+        let fg = if selected {
+            pal.on_accent
+        } else if hidden {
+            pal.text_dim
+        } else {
+            pal.text_soft
+        };
+        let label = format!(
+            "{}.  {}  ({})",
+            idx + 1,
+            shelf.full_name(zh),
+            shelf.apps.len()
+        );
+        let fit = fonts.fit_ellipsis(&label, c.s(f.mw - 240.0), row_px, Weight::Bold);
+        fonts.draw(
+            &fit,
+            c.x(f.mx + 46.0),
+            rrect.y + (rrect.height - row_px) * 0.48,
+            row_px,
+            if selected {
+                Weight::Bold
+            } else {
+                Weight::Regular
+            },
+            fg,
+        );
+        let status = if hidden {
+            pick(lang, "Hidden", "已隐藏")
+        } else {
+            pick(lang, "Shown", "显示")
+        };
+        fonts.draw_right(
+            status,
+            c.x(f.mx + f.mw - 46.0),
+            rrect.y + (rrect.height - val_px) * 0.48,
+            val_px,
+            Weight::Bold,
+            if selected {
+                pal.on_accent
+            } else if hidden {
+                pal.text_dim
+            } else {
+                pal.accent_ink
+            },
+        );
+    }
+
+    let (a_g, b_g) = if state.profile.swap_ab {
+        ("B", "A")
+    } else {
+        ("A", "B")
+    };
+    let mfy = f.my + f.mh - 52.0;
+    let mut hx = f.mx + 28.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        b_g,
+        pick(lang, "Back", "返回"),
+        false,
+        false,
+    ) + 18.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        a_g,
+        pick(lang, "Show/Hide", "显隐"),
+        false,
+        true,
+    ) + 18.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        "< >",
+        pick(lang, "Move", "排序"),
+        true,
+        false,
+    ) + 18.0;
+    let _ = draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        "Y",
+        pick(lang, "Reset", "重置"),
+        false,
+        false,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6-Tab Menu Modal (`Modal::Menu`)
+// ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
 fn draw_menu_modal(
@@ -2218,66 +2902,51 @@ fn draw_menu_modal(
     shapes: &mut ShapeAtlas,
 ) {
     let lang = state.lang();
-    let mw = (c.w - 144.0).min(860.0);
-    let mh = (c.h - 144.0).min(596.0);
-    let mx = (c.w - mw) * 0.5;
-    let my = (c.h - mh) * 0.5;
-    let panel = c.rect(mx, my, mw, mh);
-
-    let modal_r = match state.config.corners {
-        Corners::Square => 0.0,
-        Corners::Rounded => c.s(24.0),
-    };
-    shapes.scrim_around(c.screen_w, c.screen_h, panel, modal_r, pal.scrim_menu);
-    shapes.soft_shadow(panel, state.config.corners, c.s(22.0), c.s(14.0), pal.dark);
-    shapes.panel(
-        panel,
+    let f = draw_modal_shell(
+        c,
+        pal,
         state.config.corners,
-        c.s(22.0),
-        pal.surface,
-        Some((pal.edge, c.px(2.5))),
+        shapes,
+        (c.w - 64.0).min(944.0),
+        (c.h - 84.0).min(660.0),
     );
 
     // Tab bar with L1 / R1 pill glyphs
-    let tab_y = my + 24.0;
-    shapes.pill(
-        c.rect(mx + 24.0, tab_y + 4.0, 44.0, 28.0),
-        pal.raised,
-        Some((pal.edge, c.px(1.5))),
-    );
+    let tab_y = f.my + 22.0;
+    let badge_px = c.font(TypeRole::Badge);
+    let l1_r = c.rect(f.mx + 24.0, tab_y + 2.0, 50.0, 34.0);
+    shapes.pill(l1_r, pal.raised, Some((pal.edge, c.px(1.5))));
     fonts.draw_centered(
         "L1",
-        c.x(mx + 46.0),
-        c.y(tab_y + 8.0),
-        c.s(18.0),
+        l1_r.x + l1_r.width * 0.5,
+        l1_r.y + (l1_r.height - badge_px) * 0.48,
+        badge_px,
         Weight::Bold,
         pal.text_soft,
     );
-    shapes.pill(
-        c.rect(mx + mw - 68.0, tab_y + 4.0, 44.0, 28.0),
-        pal.raised,
-        Some((pal.edge, c.px(1.5))),
-    );
+    let r1_r = c.rect(f.mx + f.mw - 74.0, tab_y + 2.0, 50.0, 34.0);
+    shapes.pill(r1_r, pal.raised, Some((pal.edge, c.px(1.5))));
     fonts.draw_centered(
         "R1",
-        c.x(mx + mw - 46.0),
-        c.y(tab_y + 8.0),
-        c.s(18.0),
+        r1_r.x + r1_r.width * 0.5,
+        r1_r.y + (r1_r.height - badge_px) * 0.48,
+        badge_px,
         Weight::Bold,
         pal.text_soft,
     );
 
-    let tabs_x0 = mx + 82.0;
-    let tabs_w = mw - 164.0;
+    let tabs_x0 = f.mx + 84.0;
+    let tabs_w = f.mw - 168.0;
     let slot_w = tabs_w / MenuTab::ALL.len() as f32;
+    let tab_px = c.font(TypeRole::Action);
     for (ti, t) in MenuTab::ALL.iter().enumerate() {
         let active = *t == tab;
         let tcx = tabs_x0 + (ti as f32 + 0.5) * slot_w;
         fonts.draw_centered(
             t.label(lang),
             c.x(tcx),
-            c.y(tab_y + 2.0),
-            c.s(24.0),
+            c.y(tab_y + 3.0),
+            tab_px,
             if active {
                 Weight::Bold
             } else {
@@ -2287,29 +2956,32 @@ fn draw_menu_modal(
         );
         if active {
             shapes.pill(
-                c.rect(tcx - 32.0, tab_y + 38.0, 64.0, 6.0),
+                c.rect(tcx - 28.0, tab_y + 42.0, 56.0, 6.0),
                 pal.accent_ink,
                 None,
             );
         }
     }
 
-    // Divider line
-    shapes.rect(c.rect(mx + 24.0, tab_y + 52.0, mw - 48.0, 2.0), pal.edge);
+    shapes.rect(
+        c.rect(f.mx + 24.0, tab_y + 56.0, f.mw - 48.0, 2.0),
+        pal.edge,
+    );
 
-    // Rows
     let rows = state.menu_rows(tab, host, audio);
-    let list_y = tab_y + 68.0;
-    let row_h = 56.0;
-    let max_vis = ((mh - 160.0) / row_h).floor().max(4.0) as usize;
+    let list_y = tab_y + 70.0;
+    let row_h = 60.0;
+    let max_vis = ((f.mh - 162.0) / row_h).floor().max(4.0) as usize;
     let first = if row >= max_vis { row - max_vis + 1 } else { 0 };
+    let row_px = c.font(TypeRole::Row);
+    let val_px = c.font(TypeRole::Body);
 
     for slot in 0..max_vis {
         let idx = first + slot;
         let Some(item) = rows.get(idx) else { break };
         let selected = idx == row;
         let ry = list_y + slot as f32 * row_h;
-        let rrect = c.rect(mx + 24.0, ry, mw - 48.0, row_h - 6.0);
+        let rrect = c.rect(f.mx + 24.0, ry, f.mw - 48.0, row_h - 6.0);
         if selected {
             let fill = if item.destructive {
                 pal.warning
@@ -2339,11 +3011,23 @@ fn draw_menu_modal(
             pal.text
         };
 
-        fonts.draw(
+        let val_fit = fonts.fit_ellipsis(&item.value, c.s(f.mw * 0.42), val_px, Weight::Bold);
+        let val_w_u = fonts.measure(&val_fit, val_px, Weight::Bold) / c.scale;
+        let lbl_fit = fonts.fit_ellipsis(
             &item.label,
-            c.x(mx + 44.0),
-            c.y(ry + 11.0),
-            c.s(25.0),
+            c.s((f.mw - 108.0 - val_w_u).max(160.0)),
+            row_px,
+            if selected {
+                Weight::Bold
+            } else {
+                Weight::Regular
+            },
+        );
+        fonts.draw(
+            &lbl_fit,
+            c.x(f.mx + 44.0),
+            rrect.y + (rrect.height - row_px) * 0.48,
+            row_px,
             if selected {
                 Weight::Bold
             } else {
@@ -2351,25 +3035,23 @@ fn draw_menu_modal(
             },
             fg,
         );
-        let val_fit = fonts.fit_ellipsis(&item.value, c.s(mw * 0.44), c.s(24.0), Weight::Bold);
         fonts.draw_right(
             &val_fit,
-            c.x(mx + mw - 44.0),
-            c.y(ry + 11.0),
-            c.s(24.0),
+            c.x(f.mx + f.mw - 44.0),
+            rrect.y + (rrect.height - val_px) * 0.48,
+            val_px,
             Weight::Bold,
             val_fg,
         );
     }
 
-    // Modal footer hint
-    let mfy = my + mh - 46.0;
+    let mfy = f.my + f.mh - 52.0;
     let (a_g, b_g) = if state.profile.swap_ab {
         ("B", "A")
     } else {
         ("A", "B")
     };
-    let mut hx = mx + 28.0;
+    let mut hx = f.mx + 28.0;
     hx += draw_key_hint(
         c,
         pal,
@@ -2381,7 +3063,7 @@ fn draw_menu_modal(
         pick(lang, "Close", "关闭"),
         false,
         false,
-    ) + 22.0;
+    ) + 20.0;
     hx += draw_key_hint(
         c,
         pal,
@@ -2390,10 +3072,10 @@ fn draw_menu_modal(
         hx,
         mfy,
         a_g,
-        pick(lang, "Select / Change", "选择 / 切换"),
+        pick(lang, "Select", "确认"),
         false,
         true,
-    ) + 22.0;
+    ) + 20.0;
     let _ = draw_key_hint(
         c,
         pal,
@@ -2408,7 +3090,1470 @@ fn draw_menu_modal(
     );
 }
 
-/// Live side-by-side Light & Dark miniature UI preview Theme editor (`MENU > Display > Theme`).
+// ---------------------------------------------------------------------------
+// Store Picks Modal (`Modal::StorePicks`)
+// ---------------------------------------------------------------------------
+
+fn draw_store_picks_modal(
+    c: &Canvas,
+    pal: &Palette,
+    row: usize,
+    state: &AppState,
+    fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
+) {
+    let lang = state.lang();
+    let f = draw_modal_shell(
+        c,
+        pal,
+        state.config.corners,
+        shapes,
+        (c.w - 64.0).min(944.0),
+        (c.h - 84.0).min(660.0),
+    );
+
+    fonts.draw(
+        pick(lang, "Gizlet Store Picks", "质子商店精选"),
+        c.x(f.mx + 32.0),
+        c.y(f.my + 22.0),
+        c.font(TypeRole::ScreenTitle),
+        Weight::Bold,
+        pal.text,
+    );
+    fonts.draw_right(
+        pick(lang, "Public Catalog", "公开商店目录"),
+        c.x(f.mx + f.mw - 32.0),
+        c.y(f.my + 32.0),
+        c.font(TypeRole::Action),
+        Weight::Regular,
+        pal.text_dim,
+    );
+    shapes.rect(c.rect(f.mx + 28.0, f.my + 78.0, f.mw - 56.0, 2.0), pal.edge);
+
+    match &state.store.state {
+        StoreLoadState::Idle | StoreLoadState::Loading => {
+            fonts.draw_centered(
+                pick(
+                    lang,
+                    "Loading Gizlet Store catalog…",
+                    "正在加载质子商店目录…",
+                ),
+                c.x(f.mx + f.mw * 0.5),
+                c.y(f.my + f.mh * 0.46),
+                c.font(TypeRole::SectionHead),
+                Weight::Regular,
+                pal.text_soft,
+            );
+        }
+        StoreLoadState::Error(err) => {
+            fonts.draw_centered(
+                pick(lang, "Unable to reach Gizlet Store", "无法连接质子商店"),
+                c.x(f.mx + f.mw * 0.5),
+                c.y(f.my + f.mh * 0.40),
+                c.font(TypeRole::SectionHead),
+                Weight::Bold,
+                pal.warning,
+            );
+            fonts.draw_centered(
+                &fonts.fit_ellipsis(
+                    err,
+                    c.s(f.mw - 100.0),
+                    c.font(TypeRole::Body),
+                    Weight::Regular,
+                ),
+                c.x(f.mx + f.mw * 0.5),
+                c.y(f.my + f.mh * 0.50),
+                c.font(TypeRole::Body),
+                Weight::Regular,
+                pal.text_dim,
+            );
+        }
+        StoreLoadState::Ready => {
+            let picks = &state.store.picks;
+            if picks.is_empty() {
+                fonts.draw_centered(
+                    pick(lang, "No Store entries found", "暂无商店推荐"),
+                    c.x(f.mx + f.mw * 0.5),
+                    c.y(f.my + f.mh * 0.46),
+                    c.font(TypeRole::SectionHead),
+                    Weight::Regular,
+                    pal.text_dim,
+                );
+            } else {
+                let sel = row.min(picks.len() - 1);
+                let list_y = f.my + 92.0;
+                let row_h = 60.0;
+                let max_vis = ((f.mh - 266.0) / row_h).floor().max(3.0) as usize;
+                let first = if sel >= max_vis { sel - max_vis + 1 } else { 0 };
+                let row_px = c.font(TypeRole::Row);
+                let val_px = c.font(TypeRole::Action);
+
+                for slot in 0..max_vis {
+                    let idx = first + slot;
+                    let Some(item) = picks.get(idx) else { break };
+                    let selected = idx == sel;
+                    let ry = list_y + slot as f32 * row_h;
+                    let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 6.0);
+                    if selected {
+                        shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
+                    }
+                    let swatch = item
+                        .color
+                        .as_deref()
+                        .and_then(Rgba::from_hex)
+                        .unwrap_or(pal.accent_ink);
+                    shapes.circle(
+                        c.x(f.mx + 50.0),
+                        rrect.y + rrect.height * 0.5,
+                        c.s(9.0),
+                        if selected { pal.on_accent } else { swatch },
+                    );
+                    let fg = if selected {
+                        pal.on_accent
+                    } else {
+                        pal.text_soft
+                    };
+                    let meta = format!("{} · v{}", item.category, item.version);
+                    let mw_u = fonts.measure(&meta, val_px, Weight::Regular) / c.scale + 24.0;
+                    let name_fit = fonts.fit_ellipsis(
+                        item.display_name(lang),
+                        c.s((f.mw - 130.0 - mw_u).max(160.0)),
+                        row_px,
+                        if selected {
+                            Weight::Bold
+                        } else {
+                            Weight::Regular
+                        },
+                    );
+                    fonts.draw(
+                        &name_fit,
+                        c.x(f.mx + 72.0),
+                        rrect.y + (rrect.height - row_px) * 0.48,
+                        row_px,
+                        if selected {
+                            Weight::Bold
+                        } else {
+                            Weight::Regular
+                        },
+                        fg,
+                    );
+                    fonts.draw_right(
+                        &meta,
+                        c.x(f.mx + f.mw - 46.0),
+                        rrect.y + (rrect.height - val_px) * 0.48,
+                        val_px,
+                        Weight::Regular,
+                        if selected {
+                            pal.on_accent
+                        } else {
+                            pal.text_dim
+                        },
+                    );
+                }
+
+                // Selected pick description box above footer
+                let desc_y = f.my + f.mh - 166.0;
+                shapes.panel(
+                    c.rect(f.mx + 28.0, desc_y, f.mw - 56.0, 96.0),
+                    state.config.corners,
+                    c.s(14.0),
+                    pal.ground,
+                    Some((pal.edge, c.px(1.5))),
+                );
+                let cur = &picks[sel];
+                let body_px = c.font(TypeRole::Body);
+                let body_u = c.font_u(TypeRole::Body);
+                let desc_lines = fonts.wrap_lines(
+                    cur.display_desc(lang),
+                    c.s(f.mw - 96.0),
+                    body_px,
+                    Weight::Regular,
+                );
+                for (li, line) in desc_lines.iter().take(2).enumerate() {
+                    fonts.draw(
+                        line,
+                        c.x(f.mx + 46.0),
+                        c.y(desc_y + 14.0 + li as f32 * (body_u + 8.0)),
+                        body_px,
+                        Weight::Regular,
+                        pal.text_soft,
+                    );
+                }
+            }
+        }
+    }
+
+    let (a_g, b_g) = if state.profile.swap_ab {
+        ("B", "A")
+    } else {
+        ("A", "B")
+    };
+    let mfy = f.my + f.mh - 52.0;
+    let mut hx = f.mx + 28.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        b_g,
+        pick(lang, "Back", "返回"),
+        false,
+        false,
+    ) + 20.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        "X",
+        pick(lang, "Refresh", "刷新"),
+        false,
+        false,
+    ) + 20.0;
+    let _ = draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        a_g,
+        pick(lang, "Open in Store", "在商店查看"),
+        false,
+        true,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// External Files & .gzl Installer Modal (`Modal::Files`, `fs.external`)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn draw_files_modal(
+    c: &Canvas,
+    pal: &Palette,
+    vol_idx: usize,
+    path: &[String],
+    row: usize,
+    confirm_rm: bool,
+    state: &AppState,
+    host: &HostClient,
+    fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
+) {
+    let lang = state.lang();
+    let f = draw_modal_shell(
+        c,
+        pal,
+        state.config.corners,
+        shapes,
+        (c.w - 64.0).min(944.0),
+        (c.h - 84.0).min(660.0),
+    );
+
+    fonts.draw(
+        pick(lang, "External Files", "外置存储管理"),
+        c.x(f.mx + 32.0),
+        c.y(f.my + 22.0),
+        c.font(TypeRole::ScreenTitle),
+        Weight::Bold,
+        pal.text,
+    );
+
+    if let Some(vol) = state.ext_volumes.get(vol_idx) {
+        let free_str = vol.free_bytes.map(format_bytes).unwrap_or_default();
+        let vol_label = if free_str.is_empty() {
+            vol.id.to_uppercase()
+        } else {
+            format!(
+                "{} · {} {}",
+                vol.id.to_uppercase(),
+                free_str,
+                pick(lang, "free", "可用")
+            )
+        };
+        fonts.draw_right(
+            &vol_label,
+            c.x(f.mx + f.mw - 32.0),
+            c.y(f.my + 32.0),
+            c.font(TypeRole::Body),
+            Weight::Bold,
+            pal.accent_ink,
+        );
+    }
+
+    // Breadcrumb & volume bar
+    let bar_y = f.my + 76.0;
+    shapes.panel(
+        c.rect(f.mx + 28.0, bar_y, f.mw - 56.0, 42.0),
+        state.config.corners,
+        c.s(12.0),
+        pal.ground,
+        Some((pal.edge, c.px(1.5))),
+    );
+    let crumb = if let Some(vol) = state.ext_volumes.get(vol_idx) {
+        if path.is_empty() {
+            format!("{}/", vol.id)
+        } else {
+            format!("{}/{}/", vol.id, path.join("/"))
+        }
+    } else {
+        pick(
+            lang,
+            "No removable storage mounted",
+            "未检测到外置存储卡或 U 盘",
+        )
+        .into()
+    };
+    let act_px = c.font(TypeRole::Action);
+    fonts.draw(
+        &fonts.fit_ellipsis(&crumb, c.s(f.mw - 100.0), act_px, Weight::Bold),
+        c.x(f.mx + 44.0),
+        c.y(bar_y) + (c.s(42.0) - act_px) * 0.48,
+        act_px,
+        Weight::Bold,
+        pal.text_soft,
+    );
+
+    let list_y = bar_y + 54.0;
+    if let Some(err) = &state.ext_error {
+        draw_modal_notice(c, pal, &f, list_y, err, true, fonts);
+    } else if state.ext_volumes.is_empty() {
+        draw_modal_notice(
+            c,
+            pal,
+            &f,
+            list_y,
+            pick(
+                lang,
+                "Insert a TF2 SD card or USB drive to browse files and install .gzl packages.",
+                "插入 TF2 存储卡或 U 盘后，即可查看目录或直接安装本地 .gzl 安装包。",
+            ),
+            false,
+            fonts,
+        );
+    } else if state.ext_entries.is_empty() {
+        draw_modal_notice(
+            c,
+            pal,
+            &f,
+            list_y,
+            pick(
+                lang,
+                "Folder is empty · Press Y to create NewFolder",
+                "当前文件夹为空 · 按 Y 可新建文件夹",
+            ),
+            false,
+            fonts,
+        );
+    } else {
+        let row_h = 60.0;
+        let max_vis = ((f.mh - 208.0) / row_h).floor().max(4.0) as usize;
+        let sel = row.min(state.ext_entries.len() - 1);
+        let first = if sel >= max_vis { sel - max_vis + 1 } else { 0 };
+        let row_px = c.font(TypeRole::Row);
+        let val_px = c.font(TypeRole::Action);
+
+        for slot in 0..max_vis {
+            let idx = first + slot;
+            let Some(entry) = state.ext_entries.get(idx) else {
+                break;
+            };
+            let selected = idx == sel;
+            let ry = list_y + slot as f32 * row_h;
+            let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 6.0);
+            if selected {
+                let fill = if confirm_rm { pal.warning } else { pal.accent };
+                shapes.panel(rrect, state.config.corners, c.s(14.0), fill, None);
+            }
+            let fg = if selected {
+                if confirm_rm {
+                    Rgba::rgb(245, 244, 238)
+                } else {
+                    pal.on_accent
+                }
+            } else {
+                pal.text_soft
+            };
+            let prefix = if entry.is_dir() {
+                "[DIR]  "
+            } else if entry.is_gzl() {
+                "[GZL]  "
+            } else {
+                ""
+            };
+            let right_txt = if entry.is_dir() {
+                "›".into()
+            } else if entry.is_gzl() {
+                let sz = entry.size.map(format_bytes).unwrap_or_default();
+                format!("{} · {sz}", pick(lang, "Install", "安装"))
+            } else {
+                entry
+                    .size
+                    .map(format_bytes)
+                    .unwrap_or_else(|| entry.kind.clone())
+            };
+            let rw_u = fonts.measure(&right_txt, val_px, Weight::Bold) / c.scale + 24.0;
+            let title = format!("{prefix}{}", entry.name);
+            let fit = fonts.fit_ellipsis(
+                &title,
+                c.s((f.mw - 108.0 - rw_u).max(160.0)),
+                row_px,
+                if selected {
+                    Weight::Bold
+                } else {
+                    Weight::Regular
+                },
+            );
+            fonts.draw(
+                &fit,
+                c.x(f.mx + 46.0),
+                rrect.y + (rrect.height - row_px) * 0.48,
+                row_px,
+                if selected {
+                    Weight::Bold
+                } else {
+                    Weight::Regular
+                },
+                fg,
+            );
+            fonts.draw_right(
+                &right_txt,
+                c.x(f.mx + f.mw - 46.0),
+                rrect.y + (rrect.height - val_px) * 0.48,
+                val_px,
+                Weight::Bold,
+                if selected {
+                    fg
+                } else if entry.is_gzl() {
+                    pal.accent_ink
+                } else {
+                    pal.text_dim
+                },
+            );
+        }
+    }
+
+    let (a_g, b_g) = if state.profile.swap_ab {
+        ("B", "A")
+    } else {
+        ("A", "B")
+    };
+    let mfy = f.my + f.mh - 52.0;
+    let mut hx = f.mx + 28.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        b_g,
+        pick(lang, "Back", "返回"),
+        false,
+        false,
+    ) + 16.0;
+    if state.ext_volumes.len() > 1 {
+        hx += draw_key_hint(
+            c,
+            pal,
+            fonts,
+            shapes,
+            hx,
+            mfy,
+            "L1/R1",
+            pick(lang, "Drive", "切盘"),
+            true,
+            false,
+        ) + 16.0;
+    }
+    if host.can("fs.external") {
+        hx += draw_key_hint(
+            c,
+            pal,
+            fonts,
+            shapes,
+            hx,
+            mfy,
+            "Y",
+            pick(lang, "Mkdir", "新建"),
+            false,
+            false,
+        ) + 16.0;
+        hx += draw_key_hint(
+            c,
+            pal,
+            fonts,
+            shapes,
+            hx,
+            mfy,
+            "X",
+            pick(lang, "Del", "删除"),
+            false,
+            false,
+        ) + 16.0;
+    }
+    let _ = draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        a_g,
+        pick(lang, "Open/Install", "打开/安装"),
+        false,
+        true,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Save Vault Modal (`Modal::Saves`, `saves.manage`)
+// ---------------------------------------------------------------------------
+
+fn draw_saves_modal(
+    c: &Canvas,
+    pal: &Palette,
+    row: usize,
+    confirm_clear: bool,
+    state: &AppState,
+    fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
+) {
+    let lang = state.lang();
+    let f = draw_modal_shell(
+        c,
+        pal,
+        state.config.corners,
+        shapes,
+        (c.w - 64.0).min(944.0),
+        (c.h - 84.0).min(660.0),
+    );
+
+    fonts.draw(
+        pick(lang, "Save Vault", "存档保险箱"),
+        c.x(f.mx + 32.0),
+        c.y(f.my + 22.0),
+        c.font(TypeRole::ScreenTitle),
+        Weight::Bold,
+        pal.text,
+    );
+    fonts.draw_right(
+        "/home/backups/*.zip",
+        c.x(f.mx + f.mw - 32.0),
+        c.y(f.my + 32.0),
+        c.font(TypeRole::Action),
+        Weight::Regular,
+        pal.text_dim,
+    );
+    shapes.rect(c.rect(f.mx + 28.0, f.my + 78.0, f.mw - 56.0, 2.0), pal.edge);
+
+    let list_y = f.my + 92.0;
+    if let Some(err) = &state.saves_error {
+        draw_modal_notice(c, pal, &f, list_y, err, true, fonts);
+    } else if state.saves_list.is_empty() {
+        draw_modal_notice(
+            c,
+            pal,
+            &f,
+            list_y,
+            pick(
+                lang,
+                "No app save data found in this profile.",
+                "当前档案下暂无应用存档。",
+            ),
+            false,
+            fonts,
+        );
+    } else {
+        let row_h = 60.0;
+        let max_vis = ((f.mh - 166.0) / row_h).floor().max(4.0) as usize;
+        let sel = row.min(state.saves_list.len() - 1);
+        let first = if sel >= max_vis { sel - max_vis + 1 } else { 0 };
+        let row_px = c.font(TypeRole::Row);
+        let val_px = c.font(TypeRole::Action);
+
+        for slot in 0..max_vis {
+            let idx = first + slot;
+            let Some(entry) = state.saves_list.get(idx) else {
+                break;
+            };
+            let selected = idx == sel;
+            let ry = list_y + slot as f32 * row_h;
+            let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 6.0);
+            if selected {
+                let fill = if confirm_clear {
+                    pal.warning
+                } else {
+                    pal.accent
+                };
+                shapes.panel(rrect, state.config.corners, c.s(14.0), fill, None);
+            }
+            let fg = if selected {
+                if confirm_clear {
+                    Rgba::rgb(245, 244, 238)
+                } else {
+                    pal.on_accent
+                }
+            } else {
+                pal.text_soft
+            };
+            let right_txt = if lang.is_zh() {
+                format!("{} · {} 个文件", format_bytes(entry.bytes), entry.files)
+            } else {
+                format!("{} · {} files", format_bytes(entry.bytes), entry.files)
+            };
+            let rw_u = fonts.measure(&right_txt, val_px, Weight::Bold) / c.scale + 24.0;
+            let display_name = state
+                .raw_apps
+                .iter()
+                .find(|a| a.id == entry.app_id)
+                .map(|a| a.display_name(lang.is_zh()))
+                .unwrap_or(&entry.name);
+            let fit = fonts.fit_ellipsis(
+                display_name,
+                c.s((f.mw - 108.0 - rw_u).max(160.0)),
+                row_px,
+                if selected {
+                    Weight::Bold
+                } else {
+                    Weight::Regular
+                },
+            );
+            fonts.draw(
+                &fit,
+                c.x(f.mx + 46.0),
+                rrect.y + (rrect.height - row_px) * 0.48,
+                row_px,
+                if selected {
+                    Weight::Bold
+                } else {
+                    Weight::Regular
+                },
+                fg,
+            );
+            fonts.draw_right(
+                &right_txt,
+                c.x(f.mx + f.mw - 46.0),
+                rrect.y + (rrect.height - val_px) * 0.48,
+                val_px,
+                Weight::Bold,
+                if selected { fg } else { pal.text_dim },
+            );
+        }
+    }
+
+    let (a_g, b_g) = if state.profile.swap_ab {
+        ("B", "A")
+    } else {
+        ("A", "B")
+    };
+    let mfy = f.my + f.mh - 52.0;
+    let mut hx = f.mx + 28.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        b_g,
+        pick(lang, "Back", "返回"),
+        false,
+        false,
+    ) + 18.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        a_g,
+        pick(lang, "Export", "备份"),
+        false,
+        true,
+    ) + 18.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        "Y",
+        pick(lang, "Restore", "恢复"),
+        false,
+        false,
+    ) + 18.0;
+    let _ = draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        "X",
+        pick(lang, "Clear", "清空"),
+        false,
+        false,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Storage & Package Manager Modal (`Modal::Storage`, `packages.manage`)
+// ---------------------------------------------------------------------------
+
+fn draw_storage_modal(
+    c: &Canvas,
+    pal: &Palette,
+    row: usize,
+    confirm_uninstall: bool,
+    state: &AppState,
+    fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
+) {
+    let lang = state.lang();
+    let f = draw_modal_shell(
+        c,
+        pal,
+        state.config.corners,
+        shapes,
+        (c.w - 64.0).min(944.0),
+        (c.h - 84.0).min(660.0),
+    );
+
+    fonts.draw(
+        pick(lang, "Storage & Packages", "存储空间与卸载管理"),
+        c.x(f.mx + 32.0),
+        c.y(f.my + 22.0),
+        c.font(TypeRole::ScreenTitle),
+        Weight::Bold,
+        pal.text,
+    );
+    shapes.rect(c.rect(f.mx + 28.0, f.my + 78.0, f.mw - 56.0, 2.0), pal.edge);
+
+    if let Some(err) = &state.storage_error {
+        draw_modal_notice(c, pal, &f, f.my + 96.0, err, true, fonts);
+    } else if let Some(info) = &state.storage_info {
+        // Storage usage bar card
+        let bar_y = f.my + 92.0;
+        let bar_h = 84.0;
+        shapes.panel(
+            c.rect(f.mx + 28.0, bar_y, f.mw - 56.0, bar_h),
+            state.config.corners,
+            c.s(14.0),
+            pal.ground,
+            Some((pal.edge, c.px(1.5))),
+        );
+        let total = info.data_total.unwrap_or(0);
+        let free = info.data_free.unwrap_or(0);
+        let used = total.saturating_sub(free);
+        let ratio = if total > 0 {
+            (used as f32 / total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let rt_bytes: u64 = info.runtimes.iter().map(|r| r.bytes).sum();
+        let summary_l = if lang.is_zh() {
+            format!(
+                "系统数据区：可用 {} / 总计 {}",
+                format_bytes(free),
+                format_bytes(total)
+            )
+        } else {
+            format!(
+                "Data: {} free / {} total",
+                format_bytes(free),
+                format_bytes(total)
+            )
+        };
+        let summary_r = if rt_bytes > 0 {
+            format!(
+                "{} {}",
+                pick(lang, "Runtimes", "运行时"),
+                format_bytes(rt_bytes)
+            )
+        } else {
+            format!("{} apps", info.apps.len())
+        };
+        let act_px = c.font(TypeRole::Action);
+        fonts.draw(
+            &summary_l,
+            c.x(f.mx + 46.0),
+            c.y(bar_y + 14.0),
+            act_px,
+            Weight::Bold,
+            pal.text,
+        );
+        fonts.draw_right(
+            &summary_r,
+            c.x(f.mx + f.mw - 46.0),
+            c.y(bar_y + 14.0),
+            act_px,
+            Weight::Regular,
+            pal.text_dim,
+        );
+        // Progress track & fill
+        let track_w = f.mw - 92.0;
+        shapes.pill(
+            c.rect(f.mx + 46.0, bar_y + 54.0, track_w, 14.0),
+            pal.track,
+            None,
+        );
+        shapes.pill(
+            c.rect(f.mx + 46.0, bar_y + 54.0, (track_w * ratio).max(16.0), 14.0),
+            if ratio > 0.88 {
+                pal.warning
+            } else {
+                pal.accent_ink
+            },
+            None,
+        );
+
+        let list_y = bar_y + bar_h + 14.0;
+        let row_h = 58.0;
+        let max_vis = ((f.mh - 262.0) / row_h).floor().max(3.0) as usize;
+        if !info.apps.is_empty() {
+            let sel = row.min(info.apps.len() - 1);
+            let first = if sel >= max_vis { sel - max_vis + 1 } else { 0 };
+            let row_px = c.font(TypeRole::Row);
+            let val_px = c.font(TypeRole::Body);
+            for slot in 0..max_vis {
+                let idx = first + slot;
+                let Some(pkg) = info.apps.get(idx) else { break };
+                let selected = idx == sel;
+                let ry = list_y + slot as f32 * row_h;
+                let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 6.0);
+                if selected {
+                    let fill = if confirm_uninstall {
+                        pal.warning
+                    } else {
+                        pal.accent
+                    };
+                    shapes.panel(rrect, state.config.corners, c.s(14.0), fill, None);
+                }
+                let fg = if selected {
+                    if confirm_uninstall {
+                        Rgba::rgb(245, 244, 238)
+                    } else {
+                        pal.on_accent
+                    }
+                } else {
+                    pal.text_soft
+                };
+                let name = state.app_display_name(&pkg.id);
+                let sz = format_bytes(pkg.bytes);
+                let fit = fonts.fit_ellipsis(
+                    &name,
+                    c.s(f.mw - 240.0),
+                    row_px,
+                    if selected {
+                        Weight::Bold
+                    } else {
+                        Weight::Regular
+                    },
+                );
+                fonts.draw(
+                    &fit,
+                    c.x(f.mx + 46.0),
+                    rrect.y + (rrect.height - row_px) * 0.48,
+                    row_px,
+                    if selected {
+                        Weight::Bold
+                    } else {
+                        Weight::Regular
+                    },
+                    fg,
+                );
+                fonts.draw_right(
+                    &sz,
+                    c.x(f.mx + f.mw - 46.0),
+                    rrect.y + (rrect.height - val_px) * 0.48,
+                    val_px,
+                    Weight::Bold,
+                    if selected { fg } else { pal.text_dim },
+                );
+            }
+        }
+    }
+
+    let (a_g, b_g) = if state.profile.swap_ab {
+        ("B", "A")
+    } else {
+        ("A", "B")
+    };
+    let mfy = f.my + f.mh - 52.0;
+    let mut hx = f.mx + 28.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        b_g,
+        pick(lang, "Back", "返回"),
+        false,
+        false,
+    ) + 18.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        a_g,
+        pick(lang, "Details", "详情"),
+        false,
+        true,
+    ) + 18.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        "X",
+        pick(lang, "Uninstall", "卸载"),
+        false,
+        false,
+    ) + 18.0;
+    let _ = draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        "Y",
+        pick(lang, "Refresh", "刷新"),
+        false,
+        false,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Downloads Queue Modal (`Modal::Downloads`)
+// ---------------------------------------------------------------------------
+
+fn draw_downloads_modal(
+    c: &Canvas,
+    pal: &Palette,
+    row: usize,
+    state: &AppState,
+    fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
+) {
+    let lang = state.lang();
+    let f = draw_modal_shell(
+        c,
+        pal,
+        state.config.corners,
+        shapes,
+        (c.w - 64.0).min(944.0),
+        (c.h - 84.0).min(660.0),
+    );
+
+    fonts.draw(
+        pick(lang, "Downloads Queue", "下载队列"),
+        c.x(f.mx + 32.0),
+        c.y(f.my + 22.0),
+        c.font(TypeRole::ScreenTitle),
+        Weight::Bold,
+        pal.text,
+    );
+    shapes.rect(c.rect(f.mx + 28.0, f.my + 78.0, f.mw - 56.0, 2.0), pal.edge);
+
+    let list_y = f.my + 96.0;
+    if state.downloads.is_empty() {
+        draw_modal_notice(
+            c,
+            pal,
+            &f,
+            list_y,
+            pick(
+                lang,
+                "No active Store downloads right now. Press A to open Gizlet Store.",
+                "当前没有正在进行的商店下载任务。按 A 可打开质子商店。",
+            ),
+            false,
+            fonts,
+        );
+    } else {
+        let row_h = 74.0;
+        let max_vis = ((f.mh - 172.0) / row_h).floor().max(3.0) as usize;
+        let sel = row.min(state.downloads.len() - 1);
+        let first = if sel >= max_vis { sel - max_vis + 1 } else { 0 };
+        let row_px = c.font(TypeRole::Row);
+        let act_px = c.font(TypeRole::Action);
+
+        for slot in 0..max_vis {
+            let idx = first + slot;
+            let Some(job) = state.downloads.get(idx) else {
+                break;
+            };
+            let selected = idx == sel;
+            let ry = list_y + slot as f32 * row_h;
+            let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 8.0);
+            if selected {
+                shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
+            } else {
+                shapes.panel(
+                    rrect,
+                    state.config.corners,
+                    c.s(14.0),
+                    pal.ground,
+                    Some((pal.edge, c.px(1.5))),
+                );
+            }
+            let fg = if selected { pal.on_accent } else { pal.text };
+            fonts.draw(
+                &fonts.fit_ellipsis(&job.name, c.s(f.mw - 260.0), row_px, Weight::Bold),
+                c.x(f.mx + 46.0),
+                c.y(ry + 10.0),
+                row_px,
+                Weight::Bold,
+                fg,
+            );
+            let status_txt = match (job.stage.as_deref(), job.percent()) {
+                (Some("downloading"), Some(p)) => {
+                    format!("{} {p}%", pick(lang, "Downloading", "下载中"))
+                }
+                (Some("unpacking"), Some(p)) => {
+                    format!("{} {p}%", pick(lang, "Unpacking", "解压中"))
+                }
+                (Some("installing"), _) => pick(lang, "Installing…", "安装中…").into(),
+                _ if job.active => pick(lang, "Active", "进行中").into(),
+                _ => pick(lang, "Queued", "排队中").into(),
+            };
+            fonts.draw_right(
+                &status_txt,
+                c.x(f.mx + f.mw - 46.0),
+                c.y(ry + 14.0),
+                act_px,
+                Weight::Bold,
+                fg,
+            );
+            if let Some(pct) = job.percent() {
+                let tw = f.mw - 92.0;
+                shapes.pill(
+                    c.rect(f.mx + 46.0, ry + 48.0, tw, 8.0),
+                    if selected {
+                        pal.on_accent.with_alpha(60)
+                    } else {
+                        pal.track
+                    },
+                    None,
+                );
+                shapes.pill(
+                    c.rect(
+                        f.mx + 46.0,
+                        ry + 48.0,
+                        (tw * pct as f32 / 100.0).max(8.0),
+                        8.0,
+                    ),
+                    if selected {
+                        pal.on_accent
+                    } else {
+                        pal.accent_ink
+                    },
+                    None,
+                );
+            }
+        }
+    }
+
+    let (a_g, b_g) = if state.profile.swap_ab {
+        ("B", "A")
+    } else {
+        ("A", "B")
+    };
+    let mfy = f.my + f.mh - 52.0;
+    let mut hx = f.mx + 28.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        b_g,
+        pick(lang, "Back", "返回"),
+        false,
+        false,
+    ) + 18.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        "Y",
+        pick(lang, "Refresh", "刷新"),
+        false,
+        false,
+    ) + 18.0;
+    if !state.downloads.is_empty() {
+        let _ = draw_key_hint(
+            c,
+            pal,
+            fonts,
+            shapes,
+            hx,
+            mfy,
+            "X",
+            pick(lang, "Cancel Job", "取消下载"),
+            false,
+            true,
+        );
+    } else {
+        let _ = draw_key_hint(
+            c,
+            pal,
+            fonts,
+            shapes,
+            hx,
+            mfy,
+            a_g,
+            pick(lang, "Open Store", "打开商店"),
+            false,
+            true,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background Services Modal (`Modal::Services`)
+// ---------------------------------------------------------------------------
+
+fn draw_services_modal(
+    c: &Canvas,
+    pal: &Palette,
+    row: usize,
+    state: &AppState,
+    fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
+) {
+    let lang = state.lang();
+    let zh = lang.is_zh();
+    let f = draw_modal_shell(
+        c,
+        pal,
+        state.config.corners,
+        shapes,
+        (c.w - 64.0).min(944.0),
+        (c.h - 84.0).min(660.0),
+    );
+
+    fonts.draw(
+        pick(lang, "Background Services", "后台服务状态"),
+        c.x(f.mx + 32.0),
+        c.y(f.my + 22.0),
+        c.font(TypeRole::ScreenTitle),
+        Weight::Bold,
+        pal.text,
+    );
+    shapes.rect(c.rect(f.mx + 28.0, f.my + 78.0, f.mw - 56.0, 2.0), pal.edge);
+
+    let svcs = state.installed_services();
+    let list_y = f.my + 94.0;
+    if svcs.is_empty() {
+        draw_modal_notice(
+            c,
+            pal,
+            &f,
+            list_y,
+            pick(
+                lang,
+                "No background services installed.",
+                "暂未安装后台服务。",
+            ),
+            false,
+            fonts,
+        );
+    } else {
+        let row_h = 62.0;
+        let max_vis = ((f.mh - 166.0) / row_h).floor().max(4.0) as usize;
+        let sel = row.min(svcs.len() - 1);
+        let first = if sel >= max_vis { sel - max_vis + 1 } else { 0 };
+        let row_px = c.font(TypeRole::Row);
+        let val_px = c.font(TypeRole::Body);
+        for slot in 0..max_vis {
+            let idx = first + slot;
+            let Some(svc) = svcs.get(idx) else { break };
+            let selected = idx == sel;
+            let ry = list_y + slot as f32 * row_h;
+            let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 6.0);
+            if selected {
+                shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
+            }
+            let fg = if selected {
+                pal.on_accent
+            } else {
+                pal.text_soft
+            };
+            let title = format!("{}  v{}", svc.display_name(zh), svc.version);
+            fonts.draw(
+                &fonts.fit_ellipsis(&title, c.s(f.mw - 250.0), row_px, Weight::Bold),
+                c.x(f.mx + 46.0),
+                rrect.y + (rrect.height - row_px) * 0.48,
+                row_px,
+                if selected {
+                    Weight::Bold
+                } else {
+                    Weight::Regular
+                },
+                fg,
+            );
+            let status = if svc.running {
+                pick(lang, "Running ›", "运行中 ›")
+            } else {
+                pick(lang, "Stopped ›", "已停止 ›")
+            };
+            fonts.draw_right(
+                status,
+                c.x(f.mx + f.mw - 46.0),
+                rrect.y + (rrect.height - val_px) * 0.48,
+                val_px,
+                Weight::Bold,
+                if selected {
+                    pal.on_accent
+                } else if svc.running {
+                    pal.accent_ink
+                } else {
+                    pal.text_dim
+                },
+            );
+        }
+    }
+
+    let (a_g, b_g) = if state.profile.swap_ab {
+        ("B", "A")
+    } else {
+        ("A", "B")
+    };
+    let mfy = f.my + f.mh - 52.0;
+    let mut hx = f.mx + 28.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        b_g,
+        pick(lang, "Back", "返回"),
+        false,
+        false,
+    ) + 18.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        "Y",
+        pick(lang, "System Services", "系统服务页"),
+        false,
+        false,
+    ) + 18.0;
+    let _ = draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        a_g,
+        pick(lang, "Service Details", "服务详情"),
+        false,
+        true,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Permissions Status Modal (`Modal::Permissions`)
+// ---------------------------------------------------------------------------
+
+fn draw_permissions_modal(
+    c: &Canvas,
+    pal: &Palette,
+    row: usize,
+    state: &AppState,
+    host: &HostClient,
+    fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
+) {
+    let lang = state.lang();
+    let f = draw_modal_shell(
+        c,
+        pal,
+        state.config.corners,
+        shapes,
+        (c.w - 64.0).min(944.0),
+        (c.h - 84.0).min(660.0),
+    );
+
+    fonts.draw(
+        pick(lang, "Host Proxy Permissions", "主机代理权限状态"),
+        c.x(f.mx + 32.0),
+        c.y(f.my + 22.0),
+        c.font(TypeRole::ScreenTitle),
+        Weight::Bold,
+        pal.text,
+    );
+    let mode_lbl = format!("{} · {}", host.mode(), state.profile.name);
+    fonts.draw_right(
+        &mode_lbl,
+        c.x(f.mx + f.mw - 32.0),
+        c.y(f.my + 32.0),
+        c.font(TypeRole::Action),
+        Weight::Regular,
+        pal.text_dim,
+    );
+    shapes.rect(c.rect(f.mx + 28.0, f.my + 78.0, f.mw - 56.0, 2.0), pal.edge);
+
+    let list_y = f.my + 90.0;
+    let row_h = 58.0;
+    let max_vis = ((f.mh - 160.0) / row_h).floor().max(4.0) as usize;
+    let sel = row.min(ALL_PERMISSIONS.len() - 1);
+    let first = if sel >= max_vis { sel - max_vis + 1 } else { 0 };
+    let row_px = c.font(TypeRole::Row);
+    let val_px = c.font(TypeRole::Action);
+
+    for slot in 0..max_vis {
+        let idx = first + slot;
+        let Some(&(perm, en_lbl, zh_lbl)) = ALL_PERMISSIONS.get(idx) else {
+            break;
+        };
+        let selected = idx == sel;
+        let granted = host.can(perm);
+        let ry = list_y + slot as f32 * row_h;
+        let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 6.0);
+        if selected {
+            shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
+        }
+        let fg = if selected {
+            pal.on_accent
+        } else {
+            pal.text_soft
+        };
+        let label = format!("{}  ({perm})", pick(lang, en_lbl, zh_lbl));
+        fonts.draw(
+            &fonts.fit_ellipsis(&label, c.s(f.mw - 240.0), row_px, Weight::Regular),
+            c.x(f.mx + 44.0),
+            rrect.y + (rrect.height - row_px) * 0.48,
+            row_px,
+            if selected {
+                Weight::Bold
+            } else {
+                Weight::Regular
+            },
+            fg,
+        );
+        let badge = if granted {
+            pick(lang, "Granted", "已授权")
+        } else if host.kids_mode() {
+            pick(lang, "Kids Lock", "儿童限制")
+        } else {
+            pick(lang, "Off", "未开启")
+        };
+        fonts.draw_right(
+            badge,
+            c.x(f.mx + f.mw - 44.0),
+            rrect.y + (rrect.height - val_px) * 0.48,
+            val_px,
+            Weight::Bold,
+            if selected {
+                pal.on_accent
+            } else if granted {
+                pal.accent_ink
+            } else {
+                pal.warning
+            },
+        );
+    }
+
+    let (a_g, b_g) = if state.profile.swap_ab {
+        ("B", "A")
+    } else {
+        ("A", "B")
+    };
+    let mfy = f.my + f.mh - 52.0;
+    let mut hx = f.mx + 28.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        b_g,
+        pick(lang, "Back", "返回"),
+        false,
+        false,
+    ) + 20.0;
+    let _ = draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        a_g,
+        pick(lang, "Configure in System Details", "前往系统详情配置权限"),
+        false,
+        true,
+    );
+}
+
+fn draw_modal_notice(
+    c: &Canvas,
+    pal: &Palette,
+    f: &ModalFrame,
+    start_y: f32,
+    text: &str,
+    is_warning: bool,
+    fonts: &FontBank,
+) {
+    let body_px = c.font(TypeRole::Body);
+    let body_u = c.font_u(TypeRole::Body);
+    let lines = fonts.wrap_lines(text, c.s(f.mw - 120.0), body_px, Weight::Regular);
+    let total_h = lines.len() as f32 * (body_u + 10.0);
+    let y0 = start_y + ((f.mh - (start_y - f.my) - 70.0 - total_h) * 0.45).max(20.0);
+    for (i, line) in lines.iter().enumerate() {
+        fonts.draw_centered(
+            line,
+            c.x(f.mx + f.mw * 0.5),
+            c.y(y0 + i as f32 * (body_u + 10.0)),
+            body_px,
+            if is_warning {
+                Weight::Bold
+            } else {
+                Weight::Regular
+            },
+            if is_warning {
+                pal.warning
+            } else {
+                pal.text_soft
+            },
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Dual Theme Preview Editor (`Modal::ThemeEditor`)
+// ---------------------------------------------------------------------------
+
 fn draw_theme_editor_modal(
     c: &Canvas,
     pal: &Palette,
@@ -2418,40 +4563,28 @@ fn draw_theme_editor_modal(
     shapes: &mut ShapeAtlas,
 ) {
     let lang = state.lang();
-    let mw = (c.w - 112.0).min(900.0);
-    let mh = (c.h - 92.0).min(660.0);
-    let mx = (c.w - mw) * 0.5;
-    let my = (c.h - mh) * 0.5;
-    let panel = c.rect(mx, my, mw, mh);
-
-    let modal_r = match state.config.corners {
-        Corners::Square => 0.0,
-        Corners::Rounded => c.s(24.0),
-    };
-    shapes.scrim_around(c.screen_w, c.screen_h, panel, modal_r, pal.scrim_menu);
-    shapes.soft_shadow(panel, state.config.corners, c.s(22.0), c.s(14.0), pal.dark);
-    shapes.panel(
-        panel,
+    let f = draw_modal_shell(
+        c,
+        pal,
         state.config.corners,
-        c.s(22.0),
-        pal.surface,
-        Some((pal.edge, c.px(2.5))),
+        shapes,
+        (c.w - 64.0).min(944.0),
+        (c.h - 82.0).min(684.0),
     );
 
     fonts.draw(
         pick(lang, "Theme & Appearance", "主题与外观预览"),
-        c.x(mx + 32.0),
-        c.y(my + 22.0),
-        c.s(30.0),
+        c.x(f.mx + 32.0),
+        c.y(f.my + 18.0),
+        c.font(TypeRole::ScreenTitle),
         Weight::Bold,
         pal.text,
     );
 
-    // Side-by-side Live Light & Dark miniature previews
-    let prev_y = my + 68.0;
-    let prev_gap = 24.0;
-    let prev_w = (mw - 64.0 - prev_gap) * 0.5;
-    let prev_h = 186.0;
+    let prev_y = f.my + 70.0;
+    let prev_gap = 22.0;
+    let prev_w = (f.mw - 64.0 - prev_gap) * 0.5;
+    let prev_h = 172.0;
     let light_pal = Palette::compute(
         false,
         state.config.accent,
@@ -2466,38 +4599,41 @@ fn draw_theme_editor_modal(
     );
     draw_mini_preview(
         c,
-        mx + 32.0,
+        f.mx + 32.0,
         prev_y,
         prev_w,
         prev_h,
         &light_pal,
         state.config.corners,
         state.config.highlight,
-        pick(lang, "Light · Warm", "浅色预览"),
+        pick(lang, "Light Preview", "浅色预览"),
+        lang,
         fonts,
         shapes,
     );
     draw_mini_preview(
         c,
-        mx + 32.0 + prev_w + prev_gap,
+        f.mx + 32.0 + prev_w + prev_gap,
         prev_y,
         prev_w,
         prev_h,
         &dark_pal,
         state.config.corners,
         state.config.highlight,
-        pick(lang, "Dark · Night", "深色预览"),
+        pick(lang, "Dark Preview", "深色预览"),
+        lang,
         fonts,
         shapes,
     );
 
-    // 6 Theme option rows below previews
-    let list_y = prev_y + prev_h + 22.0;
-    let row_h = 52.0;
+    let list_y = prev_y + prev_h + 14.0;
+    let row_h = 54.0;
+    let row_px = c.font(TypeRole::Row);
+    let val_px = c.font(TypeRole::Body);
     for (i, &kind) in ThemeRowKind::ALL.iter().enumerate() {
         let selected = i == row;
         let ry = list_y + i as f32 * row_h;
-        let rrect = c.rect(mx + 24.0, ry, mw - 48.0, row_h - 6.0);
+        let rrect = c.rect(f.mx + 24.0, ry, f.mw - 48.0, row_h - 6.0);
         if selected {
             shapes.panel(rrect, state.config.corners, c.s(13.0), pal.accent, None);
         }
@@ -2510,9 +4646,9 @@ fn draw_theme_editor_modal(
         let val_fg = if selected { pal.on_accent } else { pal.text };
         fonts.draw(
             lbl,
-            c.x(mx + 42.0),
-            c.y(ry + 10.0),
-            c.s(24.0),
+            c.x(f.mx + 42.0),
+            rrect.y + (rrect.height - row_px) * 0.48,
+            row_px,
             if selected {
                 Weight::Bold
             } else {
@@ -2521,29 +4657,29 @@ fn draw_theme_editor_modal(
             fg,
         );
 
-        let mut right_edge = mx + mw - 42.0;
+        let mut right_edge = f.mx + f.mw - 42.0;
         if kind == ThemeRowKind::Accent {
-            let sw_rect = c.rect(right_edge - 24.0, ry + 11.0, 24.0, 24.0);
+            let sw_rect = c.rect(right_edge - 26.0, ry + 12.0, 26.0, 26.0);
             shapes.pill(
                 sw_rect,
                 state.config.accent.fill(),
                 Some((pal.ink, c.px(1.5))),
             );
-            right_edge -= 34.0;
+            right_edge -= 36.0;
         }
         fonts.draw_right(
             val,
             c.x(right_edge),
-            c.y(ry + 10.0),
-            c.s(24.0),
+            rrect.y + (rrect.height - val_px) * 0.48,
+            val_px,
             Weight::Bold,
             val_fg,
         );
     }
 
-    let mfy = my + mh - 44.0;
+    let mfy = f.my + f.mh - 50.0;
     let b_g = if state.profile.swap_ab { "A" } else { "B" };
-    let mut hx = mx + 28.0;
+    let mut hx = f.mx + 28.0;
     hx += draw_key_hint(
         c,
         pal,
@@ -2581,6 +4717,7 @@ fn draw_mini_preview(
     corners: Corners,
     highlight: HighlightStyle,
     caption: &str,
+    lang: Lang,
     fonts: &FontBank,
     shapes: &mut ShapeAtlas,
 ) {
@@ -2593,29 +4730,30 @@ fn draw_mini_preview(
         Some((p.edge, c.px(2.0))),
     );
 
+    let mini_px = c.font(TypeRole::Mini);
     fonts.draw(
         "10:08",
         c.x(ux + 16.0),
-        c.y(uy + 12.0),
-        c.s(15.0),
+        c.y(uy + 10.0),
+        mini_px,
         Weight::Bold,
         p.text_soft,
     );
     fonts.draw_right(
         caption,
         c.x(ux + uw - 16.0),
-        c.y(uy + 12.0),
-        c.s(15.0),
+        c.y(uy + 10.0),
+        mini_px,
         Weight::Regular,
         p.text_dim,
     );
 
-    let card_w = 72.0;
-    let card_h = 84.0;
+    let card_w = 68.0;
+    let card_h = 72.0;
     let gap = 16.0;
     let total_w = card_w * 3.0 + gap * 2.0;
     let start_x = ux + (uw - total_w) * 0.5;
-    let cy = uy + 46.0;
+    let cy = uy + 42.0;
     let sample_colors = [
         Rgba::rgb(0x4e, 0x5c, 0xc4),
         Rgba::rgb(0xc8, 0x55, 0x3d),
@@ -2671,23 +4809,28 @@ fn draw_mini_preview(
         }
     }
 
-    let pill = c.rect(ux + 16.0, uy + uh - 36.0, uw - 32.0, 24.0);
-    shapes.panel(pill, corners, c.s(8.0), p.accent, None);
+    let pill = c.rect(ux + 16.0, uy + uh - 36.0, uw - 32.0, 26.0);
+    shapes.panel(pill, corners, c.s(9.0), p.accent, None);
     fonts.draw(
-        "Focused Selection",
+        pick(lang, "Focused Selection", "当前选中项"),
         c.x(ux + 28.0),
-        c.y(uy + uh - 32.0),
-        c.s(15.0),
+        pill.y + (pill.height - mini_px) * 0.48,
+        mini_px,
         Weight::Bold,
         p.on_accent,
     );
 }
+
+// ---------------------------------------------------------------------------
+// App Details Modal (`Modal::AppDetails`)
+// ---------------------------------------------------------------------------
 
 fn draw_app_details_modal(
     c: &Canvas,
     pal: &Palette,
     app_id: &str,
     row: usize,
+    confirm_uninstall: bool,
     ctx: &mut RenderContext<'_>,
 ) {
     let Some(app) = ctx.state.raw_apps.iter().find(|a| a.id == app_id).cloned() else {
@@ -2699,34 +4842,16 @@ fn draw_app_details_modal(
     let lang = ctx.state.lang();
     let zh = lang.is_zh();
 
-    let mw = (c.w - 140.0).min(780.0);
-    let mh = 456.0;
-    let mx = (c.w - mw) * 0.5;
-    let my = (c.h - mh) * 0.5;
-    let panel = c.rect(mx, my, mw, mh);
-
-    let modal_r = match ctx.state.config.corners {
-        Corners::Square => 0.0,
-        Corners::Rounded => c.s(22.0),
-    };
-    ctx.shapes
-        .scrim_around(c.screen_w, c.screen_h, panel, modal_r, pal.scrim_menu);
-    ctx.shapes.soft_shadow(
-        panel,
+    let f = draw_modal_shell(
+        c,
+        pal,
         ctx.state.config.corners,
-        c.s(22.0),
-        c.s(14.0),
-        pal.dark,
-    );
-    ctx.shapes.panel(
-        panel,
-        ctx.state.config.corners,
-        c.s(22.0),
-        pal.surface,
-        Some((pal.edge, c.px(2.5))),
+        ctx.shapes,
+        (c.w - 84.0).min(880.0),
+        (c.h - 104.0).min(568.0),
     );
 
-    let cover_rect = c.rect(mx + 32.0, my + 32.0, 224.0, 260.0);
+    let cover_rect = c.rect(f.mx + 30.0, f.my + 30.0, 224.0, 260.0);
     draw_cover_card(
         c,
         pal,
@@ -2744,63 +4869,93 @@ fn draw_app_details_modal(
         zh,
     );
 
-    let rx = mx + 284.0;
-    let rw = mw - 316.0;
+    let rx = f.mx + 280.0;
+    let rw = f.mw - 310.0;
     ctx.fonts.draw_marquee(
         app.display_name(zh),
         c.x(rx),
-        c.y(my + 32.0),
+        c.y(f.my + 28.0),
         c.s(rw),
-        c.s(34.0),
+        c.font(TypeRole::ScreenTitle),
         Weight::Bold,
         pal.text,
         ctx.state.focus_age,
     );
     ctx.fonts.draw(
-        &app.id,
+        &ctx.fonts
+            .fit_ellipsis(&app.id, c.s(rw), c.font(TypeRole::Action), Weight::Regular),
         c.x(rx),
-        c.y(my + 76.0),
-        c.s(19.0),
+        c.y(f.my + 80.0),
+        c.font(TypeRole::Action),
         Weight::Regular,
         pal.text_dim,
     );
+    let size_part = ctx
+        .state
+        .storage_info
+        .as_ref()
+        .and_then(|s| s.app_bytes(&app.id))
+        .map(|b| format!(" · {}", format_bytes(b)))
+        .unwrap_or_default();
     let meta = format!(
-        "{}  ·  v{}  ·  {}",
+        "{} · v{} · {}{size_part}",
         platform_label(app.platform.as_deref(), zh),
         app.version,
         relative_time(lang, app.last_played_at, unix_now())
     );
     ctx.fonts.draw(
-        &meta,
+        &ctx.fonts
+            .fit_ellipsis(&meta, c.s(rw), c.font(TypeRole::Action), Weight::Regular),
         c.x(rx),
-        c.y(my + 106.0),
-        c.s(21.0),
+        c.y(f.my + 114.0),
+        c.font(TypeRole::Action),
         Weight::Regular,
         pal.text_soft,
     );
 
     let actions = ctx.state.app_detail_actions(&app, ctx.host);
-    let ay0 = my + 158.0;
-    let rh = 54.0;
-    for (i, (label, _)) in actions.iter().enumerate() {
+    let ay0 = f.my + 158.0;
+    let rh = 56.0;
+    let row_px = c.font(TypeRole::Body);
+    for (i, (label, action_id, destructive)) in actions.iter().enumerate() {
         let sel = i == row;
         let ry = ay0 + i as f32 * rh;
-        if sel {
-            ctx.shapes.panel(
-                c.rect(rx, ry, rw, rh - 6.0),
-                ctx.state.config.corners,
-                c.s(12.0),
-                pal.accent,
-                None,
-            );
+        if ry + rh > f.my + f.mh - 56.0 {
+            break;
         }
+        let rrect = c.rect(rx, ry, rw, rh - 6.0);
+        if sel {
+            let fill = if *destructive {
+                pal.warning
+            } else {
+                pal.accent
+            };
+            ctx.shapes
+                .panel(rrect, ctx.state.config.corners, c.s(12.0), fill, None);
+        }
+        let display_lbl = if *action_id == "uninstall" && confirm_uninstall && sel {
+            pick(lang, "Confirm Uninstall?", "再次按 A 确认卸载？")
+        } else {
+            label.as_str()
+        };
+        let fg = if sel {
+            if *destructive {
+                Rgba::rgb(245, 244, 238)
+            } else {
+                pal.on_accent
+            }
+        } else if *destructive {
+            pal.warning
+        } else {
+            pal.text_soft
+        };
         ctx.fonts.draw(
-            label,
+            display_lbl,
             c.x(rx + 18.0),
-            c.y(ry + 11.0),
-            c.s(24.0),
+            rrect.y + (rrect.height - row_px) * 0.48,
+            row_px,
             if sel { Weight::Bold } else { Weight::Regular },
-            if sel { pal.on_accent } else { pal.text_soft },
+            fg,
         );
     }
 
@@ -2810,8 +4965,8 @@ fn draw_app_details_modal(
         pal,
         ctx.fonts,
         ctx.shapes,
-        mx + 32.0,
-        my + mh - 46.0,
+        f.mx + 30.0,
+        f.my + f.mh - 50.0,
         b_g,
         pick(lang, "Close", "关闭"),
         false,
@@ -2819,122 +4974,9 @@ fn draw_app_details_modal(
     );
 }
 
-fn draw_welcome_modal(
-    c: &Canvas,
-    pal: &Palette,
-    state: &AppState,
-    fonts: &FontBank,
-    shapes: &mut ShapeAtlas,
-) {
-    let lang = state.lang();
-    let mw = (c.w - 120.0).min(880.0);
-    let mh = (c.h - 116.0).min(610.0);
-    let mx = (c.w - mw) * 0.5;
-    let my = (c.h - mh) * 0.5;
-    let panel = c.rect(mx, my, mw, mh);
-
-    let modal_r = match state.config.corners {
-        Corners::Square => 0.0,
-        Corners::Rounded => c.s(24.0),
-    };
-    shapes.scrim_around(c.screen_w, c.screen_h, panel, modal_r, pal.scrim_menu);
-    shapes.soft_shadow(panel, state.config.corners, c.s(24.0), c.s(16.0), pal.dark);
-    shapes.panel(
-        panel,
-        state.config.corners,
-        c.s(24.0),
-        pal.surface,
-        Some((pal.edge, c.px(2.5))),
-    );
-
-    shapes.pill(
-        c.rect(mx + 36.0, my + 30.0, 68.0, 8.0),
-        pal.accent_ink,
-        None,
-    );
-    fonts.draw(
-        pick(lang, "Welcome to Shelf Launcher", "欢迎使用书架启动器"),
-        c.x(mx + 36.0),
-        c.y(my + 50.0),
-        c.s(38.0),
-        Weight::Bold,
-        pal.text,
-    );
-    fonts.draw(
-        pick(
-            lang,
-            "Built with ZyperOS's GPL-3.0 Design System & Animated System Art",
-            "基于 ZyperOS 开源 GPL-3.0 设计体系与动画主机像素素材构建",
-        ),
-        c.x(mx + 36.0),
-        c.y(my + 98.0),
-        c.s(22.0),
-        Weight::Bold,
-        pal.accent_ink,
-    );
-
-    let card_y = my + 144.0;
-    let card_h = mh - 246.0;
-    shapes.panel(
-        c.rect(mx + 36.0, card_y, mw - 72.0, card_h),
-        state.config.corners,
-        c.s(16.0),
-        pal.ground,
-        Some((pal.edge, c.px(1.5))),
-    );
-
-    let mut ty = card_y + 20.0;
-    let wrap_w = c.s(mw - 120.0);
-    for (idx, para) in i18n::welcome_lines(lang).iter().enumerate() {
-        let is_link = idx == 2 || idx == 3;
-        let sz = if is_link { 22.0 } else { 21.0 };
-        let col = if is_link {
-            pal.accent_ink
-        } else {
-            pal.text_soft
-        };
-        let wt = if is_link {
-            Weight::Bold
-        } else {
-            Weight::Regular
-        };
-        for line in fonts.wrap_lines(para, wrap_w, c.s(sz), wt) {
-            if ty + sz > card_y + card_h - 10.0 {
-                break;
-            }
-            fonts.draw(&line, c.x(mx + 58.0), c.y(ty), c.s(sz), wt, col);
-            ty += sz + 7.0;
-        }
-        ty += if is_link { 4.0 } else { 10.0 };
-    }
-
-    let a_g = if state.profile.swap_ab { "B" } else { "A" };
-    let cta_lbl = pick(lang, "Get Started", "开始使用");
-    let cta_w = 240.0;
-    let cta_rect = c.rect(mx + mw - 36.0 - cta_w, my + mh - 76.0, cta_w, 48.0);
-    shapes.panel(cta_rect, state.config.corners, c.s(24.0), pal.accent, None);
-    fonts.draw_centered(
-        &format!("({a_g})  {cta_lbl}"),
-        cta_rect.x + cta_rect.width * 0.5,
-        cta_rect.y + c.s(11.0),
-        c.s(24.0),
-        Weight::Bold,
-        pal.on_accent,
-    );
-
-    fonts.draw(
-        pick(
-            lang,
-            "GPL-3.0-only · View full NOTICE anytime in Menu > About",
-            "GPL-3.0-only · 可随时在 菜单 > 关于 查看完整协议",
-        ),
-        c.x(mx + 36.0),
-        c.y(my + mh - 62.0),
-        c.s(19.0),
-        Weight::Regular,
-        pal.text_dim,
-    );
-}
+// ---------------------------------------------------------------------------
+// Licenses & Attributions Modal (`Modal::Licenses`)
+// ---------------------------------------------------------------------------
 
 fn draw_licenses_modal(
     c: &Canvas,
@@ -2949,49 +4991,40 @@ fn draw_licenses_modal(
     let page = page.min(pages.len().saturating_sub(1));
     let (heading, lines) = &pages[page];
 
-    let mw = (c.w - 112.0).min(890.0);
-    let mh = (c.h - 104.0).min(636.0);
-    let mx = (c.w - mw) * 0.5;
-    let my = (c.h - mh) * 0.5;
-    let panel = c.rect(mx, my, mw, mh);
-
-    let modal_r = match state.config.corners {
-        Corners::Square => 0.0,
-        Corners::Rounded => c.s(24.0),
-    };
-    shapes.scrim_around(c.screen_w, c.screen_h, panel, modal_r, pal.scrim_menu);
-    shapes.soft_shadow(panel, state.config.corners, c.s(22.0), c.s(14.0), pal.dark);
-    shapes.panel(
-        panel,
+    let f = draw_modal_shell(
+        c,
+        pal,
         state.config.corners,
-        c.s(22.0),
-        pal.surface,
-        Some((pal.edge, c.px(2.5))),
+        shapes,
+        (c.w - 64.0).min(944.0),
+        (c.h - 84.0).min(660.0),
     );
 
     fonts.draw(
         heading,
-        c.x(mx + 34.0),
-        c.y(my + 26.0),
-        c.s(30.0),
+        c.x(f.mx + 32.0),
+        c.y(f.my + 22.0),
+        c.font(TypeRole::ScreenTitle),
         Weight::Bold,
         pal.text,
     );
     fonts.draw_right(
         &format!("{} / {}", page + 1, pages.len()),
-        c.x(mx + mw - 34.0),
-        c.y(my + 30.0),
-        c.s(22.0),
+        c.x(f.mx + f.mw - 32.0),
+        c.y(f.my + 32.0),
+        c.font(TypeRole::Body),
         Weight::Regular,
         pal.text_dim,
     );
-    shapes.rect(c.rect(mx + 24.0, my + 72.0, mw - 48.0, 2.0), pal.edge);
+    shapes.rect(c.rect(f.mx + 24.0, f.my + 78.0, f.mw - 48.0, 2.0), pal.edge);
 
-    let mut ty = my + 90.0;
-    let wrap_w = c.s(mw - 72.0);
+    let mut ty = f.my + 94.0;
+    let wrap_w = c.s(f.mw - 68.0);
+    let body_px = c.font(TypeRole::Body);
+    let body_u = c.font_u(TypeRole::Body);
     for para in lines {
         if para.is_empty() {
-            ty += 12.0;
+            ty += 10.0;
             continue;
         }
         let is_url = para.contains("https://");
@@ -3005,24 +5038,24 @@ fn draw_licenses_modal(
         } else {
             Weight::Regular
         };
-        for wline in fonts.wrap_lines(para, wrap_w, c.s(21.0), wt) {
-            if ty + 24.0 > my + mh - 64.0 {
+        for wline in fonts.wrap_lines(para, wrap_w, body_px, wt) {
+            if ty + body_u > f.my + f.mh - 64.0 {
                 break;
             }
-            fonts.draw(&wline, c.x(mx + 36.0), c.y(ty), c.s(21.0), wt, col);
-            ty += 28.0;
+            fonts.draw(&wline, c.x(f.mx + 34.0), c.y(ty), body_px, wt, col);
+            ty += body_u + 7.0;
         }
     }
 
     let b_g = if state.profile.swap_ab { "A" } else { "B" };
-    let mut hx = mx + 32.0;
+    let mut hx = f.mx + 28.0;
     hx += draw_key_hint(
         c,
         pal,
         fonts,
         shapes,
         hx,
-        my + mh - 48.0,
+        f.my + f.mh - 52.0,
         b_g,
         pick(lang, "Back", "返回"),
         false,
@@ -3034,12 +5067,76 @@ fn draw_licenses_modal(
         fonts,
         shapes,
         hx,
-        my + mh - 48.0,
+        f.my + f.mh - 52.0,
         "L1 / R1",
         pick(lang, "Page", "翻页"),
         true,
         true,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Floating Volume / Brightness OSD HUD & Toast
+// ---------------------------------------------------------------------------
+
+fn draw_osd_hud(
+    c: &Canvas,
+    pal: &Palette,
+    osd: &OsdHud,
+    corners: Corners,
+    fonts: &FontBank,
+    shapes: &mut ShapeAtlas,
+) {
+    let pw = 360.0;
+    let ph = 54.0;
+    let px = (c.w - pw) * 0.5;
+    let py = 68.0;
+    let rect = c.rect(px, py, pw, ph);
+    shapes.soft_shadow(rect, corners, c.s(27.0), c.s(10.0), pal.dark);
+    shapes.panel(
+        rect,
+        corners,
+        c.s(27.0),
+        pal.surface,
+        Some((pal.accent_ink, c.px(2.0))),
+    );
+    let act_px = c.font(TypeRole::Action);
+    fonts.draw(
+        &osd.label,
+        c.x(px + 22.0),
+        rect.y + (rect.height - act_px) * 0.48,
+        act_px,
+        Weight::Bold,
+        pal.text,
+    );
+    let val_str = if osd.muted {
+        "MUTE".into()
+    } else {
+        format!("{}%", osd.percent)
+    };
+    fonts.draw_right(
+        &val_str,
+        c.x(px + pw - 22.0),
+        rect.y + (rect.height - act_px) * 0.48,
+        act_px,
+        Weight::Bold,
+        if osd.muted {
+            pal.warning
+        } else {
+            pal.accent_ink
+        },
+    );
+    let bar_x = px + 132.0;
+    let bar_w = pw - 228.0;
+    shapes.pill(c.rect(bar_x, py + 21.0, bar_w, 12.0), pal.track, None);
+    let fill_w = if osd.muted {
+        0.0
+    } else {
+        (bar_w * osd.percent as f32 / 100.0).max(10.0)
+    };
+    if fill_w > 0.0 {
+        shapes.pill(c.rect(bar_x, py + 21.0, fill_w, 12.0), pal.accent_ink, None);
+    }
 }
 
 fn draw_toast(
@@ -3051,18 +5148,18 @@ fn draw_toast(
     fonts: &FontBank,
     shapes: &mut ShapeAtlas,
 ) {
-    let sz = c.s(22.0);
-    let tw_u = (fonts.measure(text, sz, Weight::Bold) / c.scale).min(c.w - 160.0);
-    let pw = tw_u + 44.0;
-    let ph = 42.0;
+    let sz = c.font(TypeRole::Action);
+    let tw_u = (fonts.measure(text, sz, Weight::Bold) / c.scale).min(c.w - 120.0);
+    let pw = tw_u + 48.0;
+    let ph = 48.0;
     let px = (c.w - pw) * 0.5;
-    let py = 66.0;
+    let py = 68.0;
     let rect = c.rect(px, py, pw, ph);
-    shapes.soft_shadow(rect, corners, c.s(21.0), c.s(8.0), pal.dark);
+    shapes.soft_shadow(rect, corners, c.s(24.0), c.s(8.0), pal.dark);
     shapes.panel(
         rect,
         corners,
-        c.s(21.0),
+        c.s(24.0),
         if is_warning { pal.warning } else { pal.surface },
         Some((
             if is_warning {
@@ -3077,7 +5174,7 @@ fn draw_toast(
     fonts.draw_centered(
         &fitted,
         rect.x + rect.width * 0.5,
-        rect.y + c.s(9.0),
+        rect.y + (rect.height - sz) * 0.48,
         sz,
         Weight::Bold,
         if is_warning {

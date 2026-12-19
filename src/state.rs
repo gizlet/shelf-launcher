@@ -1,5 +1,10 @@
 //! Interactive state machine, input repeat controller, and host action dispatcher
-//! for Shelf Launcher.
+//! for Shelf Launcher (`io.gizlet.shelf-launcher`).
+//!
+//! Supports all 8 Gizlet OS host-proxy permissions (`apps.read`, `apps.launch`,
+//! `status.read`, `system.open`, `device.control`, `fs.external`, `saves.manage`,
+//! `packages.manage`) plus public Gizlet Store catalog discovery with graceful
+//! degradation in Preview mode, Kids Mode, and partial-permission setups.
 //!
 //! SPDX-License-Identifier: GPL-3.0-only
 
@@ -8,17 +13,27 @@ use crate::config::{LauncherConfig, format_half_hour};
 use crate::design::{
     Appearance, HomeGridRule, HomeLayout, Palette, ShelfView, damp, shelf_grid_cols,
 };
-use crate::host::{AppItem, DeviceStatus, HostClient, HostError, ProfileInfo, must_exit};
+use crate::host::{
+    ALL_PERMISSIONS, AppItem, DeviceStatus, DownloadJob, ExternalEntry, ExternalVolume, HostClient,
+    HostError, ProfileInfo, SaveEntry, StorageInfo, format_bytes, must_exit,
+};
 use crate::i18n::{
     self, Lang, accent_name, appearance_name, corners_name, dark_tone_name, highlight_name,
     home_layout_name, lang_choice_name, light_tone_name, on_off, pick, shelf_view_name,
     sort_mode_name, sound_voice_name,
 };
-use crate::shelves::{Shelf, build_shelves, locate_return_focus};
+use crate::shelves::{Shelf, build_all_shelves, build_shelves, locate_return_focus};
+use crate::store::StoreCatalog;
 use gizlet_device_input::Button;
 use serde_json::json;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Filter slots for the A–Z Quick Search modal (`All`, `Fav`, `A`..`Z`, `#`).
+pub const SEARCH_FILTERS: &[&str] = &[
+    "All", "Fav", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
+    "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "#",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -31,15 +46,17 @@ pub enum MenuTab {
     Library,
     Display,
     Sound,
+    Tools,
     System,
     About,
 }
 
 impl MenuTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Library,
         Self::Display,
         Self::Sound,
+        Self::Tools,
         Self::System,
         Self::About,
     ];
@@ -51,9 +68,10 @@ impl MenuTab {
 
     pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            Self::Library => pick(lang, "Library", "库与排序"),
+            Self::Library => pick(lang, "Library", "库"),
             Self::Display => pick(lang, "Display", "显示"),
             Self::Sound => pick(lang, "Sound", "声音"),
+            Self::Tools => pick(lang, "Tools", "工具"),
             Self::System => pick(lang, "System", "系统"),
             Self::About => pick(lang, "About", "关于"),
         }
@@ -63,12 +81,58 @@ impl MenuTab {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Modal {
     None,
-    SetupGuide { connect_error: Option<String> },
+    SetupGuide {
+        connect_error: Option<String>,
+    },
     Welcome,
-    AppDetails { app_id: String, row: usize },
-    Menu { tab: MenuTab, row: usize },
-    ThemeEditor { row: usize },
-    Licenses { page: usize },
+    Search {
+        filter_idx: usize,
+        row: usize,
+    },
+    ShelfManager {
+        row: usize,
+    },
+    AppDetails {
+        app_id: String,
+        row: usize,
+        confirm_uninstall: bool,
+    },
+    Menu {
+        tab: MenuTab,
+        row: usize,
+    },
+    ThemeEditor {
+        row: usize,
+    },
+    StorePicks {
+        row: usize,
+    },
+    Files {
+        vol_idx: usize,
+        path: Vec<String>,
+        row: usize,
+        confirm_rm: bool,
+    },
+    Saves {
+        row: usize,
+        confirm_clear: bool,
+    },
+    Storage {
+        row: usize,
+        confirm_uninstall: bool,
+    },
+    Downloads {
+        row: usize,
+    },
+    Services {
+        row: usize,
+    },
+    Permissions {
+        row: usize,
+    },
+    Licenses {
+        page: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -83,11 +147,14 @@ pub struct MenuRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
     // Library
+    OpenSearch,
+    OpenShelfManager,
     HomeLayout,
     DefaultShelfView,
     SortMode,
     FavoritesFirst,
     ShowAllShelf,
+    RefreshLibrary,
     // Display
     OpenThemeEditor,
     Appearance,
@@ -98,23 +165,34 @@ pub enum MenuAction {
     // Sound
     DeviceVolume,
     DeviceMute,
+    NowPlayingToggle,
+    NowPlayingTrack,
+    NowPlayingVolume,
     SoundVoice,
     BgmEnabled,
     BgmVolume,
     BgmTrack,
+    // Tools
+    OpenStorePicks,
+    OpenFiles,
+    OpenSaves,
+    OpenStorage,
+    OpenDownloads,
+    OpenServicesList,
     // System
-    NowPlayingToggle,
     NowPlayingOpen,
     OpenStore,
+    OpenStoreSearch,
     OpenUpdates,
     OpenSettings,
     OpenProfiles,
-    OpenServices,
+    OpenServicesSystem,
     OpenPower,
     SleepNow,
     OpenSystemHome,
     // About
     ShowWelcome,
+    OpenPermissions,
     OpenLicenses,
     Noop,
 }
@@ -144,6 +222,14 @@ impl ThemeRowKind {
 pub struct Toast {
     pub text: String,
     pub is_warning: bool,
+    pub remaining: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct OsdHud {
+    pub label: String,
+    pub percent: u8,
+    pub muted: bool,
     pub remaining: f32,
 }
 
@@ -191,6 +277,15 @@ pub struct AppState {
     pub status: DeviceStatus,
     pub raw_apps: Vec<AppItem>,
     pub shelves: Vec<Shelf>,
+    pub downloads: Vec<DownloadJob>,
+    pub store: StoreCatalog,
+    pub ext_volumes: Vec<ExternalVolume>,
+    pub ext_entries: Vec<ExternalEntry>,
+    pub ext_error: Option<String>,
+    pub saves_list: Vec<SaveEntry>,
+    pub saves_error: Option<String>,
+    pub storage_info: Option<StorageInfo>,
+    pub storage_error: Option<String>,
     pub permission_warning: Option<String>,
     pub screen: Screen,
     pub modal: Modal,
@@ -201,6 +296,7 @@ pub struct AppState {
     pub should_exit: bool,
     pub toast: Option<Toast>,
     pub song_toast: Option<Toast>,
+    pub osd: Option<OsdHud>,
     pub focus_age: f32,
     pub sheen_t: f32,
     pub anim_shelf_pos: f32,
@@ -225,43 +321,18 @@ impl AppState {
         }
         let lang = Lang::resolve(config.language, &profile.language);
 
-        let (raw_apps, permission_warning) = match host.call("apps.list", json!({})) {
-            Ok(resp) => {
-                let list = resp["apps"]
-                    .as_array()
-                    .map(|arr| arr.iter().filter_map(AppItem::from_json).collect())
-                    .unwrap_or_default();
-                (list, None)
-            }
-            Err(HostError { code, .. }) if code == "permission_denied" => (
-                Vec::new(),
-                Some(
-                    pick(
-                        lang,
-                        "Allow \"Read installed apps\" in this launcher's details, or press FN > Quit.",
-                        "请在系统应用详情里开启「读取已装应用」权限，或按 FN > 退出。",
-                    )
-                    .to_string(),
-                ),
-            ),
-            Err(e) => (
-                Vec::new(),
-                Some(if lang.is_zh() {
-                    format!("暂时无法读取应用列表：{}", e.message)
-                } else {
-                    format!("Could not read installed apps: {}", e.message)
-                }),
-            ),
-        };
+        let (raw_apps, permission_warning) = fetch_apps_and_services(host, lang);
 
         let mut status = DeviceStatus::default();
         if let Ok(st) = host.call("status.get", json!({})) {
             status.apply_status_json(&st);
         }
+        let mut downloads = Vec::new();
         if let Ok(dl) = host.call("downloads.list", json!({}))
             && let Some(jobs) = dl["jobs"].as_array()
         {
-            status.active_downloads = jobs.len();
+            downloads = jobs.iter().filter_map(DownloadJob::from_json).collect();
+            status.active_downloads = downloads.len();
         }
 
         let shelves = build_shelves(&raw_apps, &config, lang.is_zh());
@@ -291,6 +362,8 @@ impl AppState {
             (false, Modal::None)
         };
 
+        let store = StoreCatalog::new(host.is_demo());
+
         Ok(Self {
             config_path,
             config,
@@ -298,6 +371,15 @@ impl AppState {
             status,
             raw_apps,
             shelves,
+            downloads,
+            store,
+            ext_volumes: Vec::new(),
+            ext_entries: Vec::new(),
+            ext_error: None,
+            saves_list: Vec::new(),
+            saves_error: None,
+            storage_info: None,
+            storage_error: None,
             permission_warning,
             screen,
             modal,
@@ -308,6 +390,7 @@ impl AppState {
             should_exit: false,
             toast: None,
             song_toast: None,
+            osd: None,
             focus_age: 0.0,
             sheen_t: 0.0,
             anim_shelf_pos: shelf_idx as f32,
@@ -350,8 +433,77 @@ impl AppState {
             .unwrap_or(self.config.default_shelf_view)
     }
 
+    pub fn installed_apps_count(&self) -> usize {
+        self.raw_apps
+            .iter()
+            .filter(|a| a.kind == "app" && !a.is_self)
+            .count()
+    }
+
+    pub fn installed_services(&self) -> Vec<&AppItem> {
+        let mut svcs: Vec<&AppItem> = self
+            .raw_apps
+            .iter()
+            .filter(|a| a.kind == "service")
+            .collect();
+        svcs.sort_by(|a, b| b.running.cmp(&a.running).then_with(|| a.name.cmp(&b.name)));
+        svcs
+    }
+
     pub fn pending_updates_count(&self) -> usize {
-        self.raw_apps.iter().filter(|a| a.has_update).count()
+        self.raw_apps
+            .iter()
+            .filter(|a| a.kind == "app" && a.has_update)
+            .count()
+    }
+
+    pub fn all_shelves_for_manager(&self) -> Vec<Shelf> {
+        build_all_shelves(&self.raw_apps, &self.config, self.lang().is_zh())
+    }
+
+    /// Filters installed apps matching the selected slot in `SEARCH_FILTERS`.
+    pub fn search_matches(&self, filter_idx: usize) -> Vec<&AppItem> {
+        let zh = self.lang().is_zh();
+        let slot = SEARCH_FILTERS.get(filter_idx).copied().unwrap_or("All");
+        let mut list: Vec<&AppItem> = self
+            .raw_apps
+            .iter()
+            .filter(|a| a.kind == "app" && !a.is_self)
+            .filter(|a| match slot {
+                "All" => true,
+                "Fav" => self.config.favorites.contains(&a.id),
+                "#" => {
+                    let first_en = a.name.chars().next();
+                    let first_zh = a.localized_name.chars().next();
+                    !first_en.is_some_and(|c| c.is_ascii_alphabetic())
+                        && !first_zh.is_some_and(|c| c.is_ascii_alphabetic())
+                }
+                letter => {
+                    let target = letter.chars().next().unwrap_or('A');
+                    let en_hit = a
+                        .name
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.to_ascii_uppercase() == target);
+                    let zh_hit = a
+                        .localized_name
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.to_ascii_uppercase() == target);
+                    en_hit || zh_hit
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            let fa = self.config.favorites.contains(&a.id);
+            let fb = self.config.favorites.contains(&b.id);
+            fb.cmp(&fa).then_with(|| {
+                a.display_name(zh)
+                    .to_lowercase()
+                    .cmp(&b.display_name(zh).to_lowercase())
+            })
+        });
+        list
     }
 
     pub fn save_config(&self) {
@@ -373,6 +525,141 @@ impl AppState {
             is_warning: false,
             remaining: 3.5,
         });
+        self.glyphs_dirty = true;
+    }
+
+    pub fn show_osd(&mut self, label: impl Into<String>, percent: u8, muted: bool) {
+        self.osd = Some(OsdHud {
+            label: label.into(),
+            percent: percent.min(100),
+            muted,
+            remaining: 1.8,
+        });
+        self.glyphs_dirty = true;
+    }
+
+    pub fn refresh_apps(&mut self, host: &mut HostClient) {
+        let lang = self.lang();
+        let (apps, warn) = fetch_apps_and_services(host, lang);
+        self.raw_apps = apps;
+        self.permission_warning = warn;
+        self.rebuild_shelves_preserving_focus();
+    }
+
+    pub fn refresh_downloads(&mut self, host: &mut HostClient) {
+        if let Ok(dl) = host.call("downloads.list", json!({}))
+            && let Some(jobs) = dl["jobs"].as_array()
+        {
+            self.downloads = jobs.iter().filter_map(DownloadJob::from_json).collect();
+            self.status.active_downloads = self.downloads.len();
+            self.glyphs_dirty = true;
+        }
+    }
+
+    pub fn load_external_volumes(&mut self, host: &mut HostClient) {
+        let lang = self.lang();
+        self.ext_error = None;
+        if !host.can("fs.external") {
+            self.ext_volumes.clear();
+            self.ext_entries.clear();
+            self.ext_error = Some(permission_hint(lang, "fs.external", host.kids_mode()));
+            self.glyphs_dirty = true;
+            return;
+        }
+        match host.call("fs.external.volumes", json!({})) {
+            Ok(resp) => {
+                self.ext_volumes = resp["volumes"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(ExternalVolume::from_json).collect())
+                    .unwrap_or_default();
+                if let Some(first) = self.ext_volumes.first().cloned() {
+                    self.load_external_dir(host, &first.id, &[]);
+                } else {
+                    self.ext_entries.clear();
+                }
+            }
+            Err(e) => {
+                self.ext_volumes.clear();
+                self.ext_entries.clear();
+                self.ext_error = Some(friendly_host_error(lang, &e));
+            }
+        }
+        self.glyphs_dirty = true;
+    }
+
+    pub fn load_external_dir(&mut self, host: &mut HostClient, volume_id: &str, path: &[String]) {
+        let lang = self.lang();
+        self.ext_error = None;
+        let rel = path.join("/");
+        match host.call(
+            "fs.external.ls",
+            json!({ "volume": volume_id, "path": rel }),
+        ) {
+            Ok(resp) => {
+                let mut entries: Vec<ExternalEntry> = resp["entries"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(ExternalEntry::from_json).collect())
+                    .unwrap_or_default();
+                // Folders first, then files alphabetically.
+                entries.sort_by(|a, b| {
+                    b.is_dir()
+                        .cmp(&a.is_dir())
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                });
+                self.ext_entries = entries;
+            }
+            Err(e) => {
+                self.ext_entries.clear();
+                self.ext_error = Some(friendly_host_error(lang, &e));
+            }
+        }
+        self.glyphs_dirty = true;
+    }
+
+    pub fn load_saves(&mut self, host: &mut HostClient) {
+        let lang = self.lang();
+        self.saves_error = None;
+        if !host.can("saves.manage") {
+            self.saves_list.clear();
+            self.saves_error = Some(permission_hint(lang, "saves.manage", host.kids_mode()));
+            self.glyphs_dirty = true;
+            return;
+        }
+        match host.call("saves.list", json!({})) {
+            Ok(resp) => {
+                let mut list: Vec<SaveEntry> = resp["saves"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(SaveEntry::from_json).collect())
+                    .unwrap_or_default();
+                list.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+                self.saves_list = list;
+            }
+            Err(e) => {
+                self.saves_list.clear();
+                self.saves_error = Some(friendly_host_error(lang, &e));
+            }
+        }
+        self.glyphs_dirty = true;
+    }
+
+    pub fn load_storage(&mut self, host: &mut HostClient) {
+        let lang = self.lang();
+        self.storage_error = None;
+        if !host.can("packages.manage") {
+            self.storage_info = None;
+            self.storage_error = Some(permission_hint(lang, "packages.manage", host.kids_mode()));
+            self.glyphs_dirty = true;
+            return;
+        }
+        match host.call("packages.storage", json!({})) {
+            Ok(resp) => {
+                self.storage_info = Some(StorageInfo::from_json(&resp));
+            }
+            Err(e) => {
+                self.storage_info = None;
+                self.storage_error = Some(friendly_host_error(lang, &e));
+            }
+        }
         self.glyphs_dirty = true;
     }
 
@@ -433,6 +720,16 @@ impl AppState {
                 self.song_toast = None;
             }
         }
+        if let Some(o) = &mut self.osd {
+            o.remaining -= dt;
+            if o.remaining <= 0.0 {
+                self.osd = None;
+            }
+        }
+
+        if self.store.poll() {
+            self.glyphs_dirty = true;
+        }
 
         for (event, data) in host.events() {
             match event.as_str() {
@@ -443,7 +740,9 @@ impl AppState {
                 }
                 "downloads.changed" => {
                     if let Some(jobs) = data["jobs"].as_array() {
-                        self.status.active_downloads = jobs.len();
+                        self.downloads = jobs.iter().filter_map(DownloadJob::from_json).collect();
+                        self.status.active_downloads = self.downloads.len();
+                        self.glyphs_dirty = true;
                     }
                 }
                 "session.handoff" | "closed" => {
@@ -454,11 +753,7 @@ impl AppState {
             }
         }
 
-        let ext_playing = self
-            .status
-            .now_playing
-            .as_ref()
-            .is_some_and(|n| n.state == "playing");
+        let ext_playing = self.status.now_playing.as_ref().is_some_and(|n| n.playing);
         if let Some(track_msg) = audio.update(ext_playing) {
             self.show_song_toast(track_msg);
         }
@@ -527,13 +822,834 @@ impl AppState {
                 }
                 return;
             }
+            Modal::Search {
+                mut filter_idx,
+                mut row,
+            } => {
+                if back || select_btn {
+                    self.modal = Modal::None;
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                let n_filters = SEARCH_FILTERS.len();
+                if left || l_btn {
+                    filter_idx = (filter_idx + n_filters - 1) % n_filters;
+                    row = 0;
+                    self.reset_focus_timers();
+                    audio.play(Cue::Move, left_rep);
+                } else if right || r_btn {
+                    filter_idx = (filter_idx + 1) % n_filters;
+                    row = 0;
+                    self.reset_focus_timers();
+                    audio.play(Cue::Move, right_rep);
+                }
+                let matches: Vec<AppItem> = self
+                    .search_matches(filter_idx)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                if !matches.is_empty() {
+                    row = row.min(matches.len() - 1);
+                    if up {
+                        if row > 0 {
+                            row -= 1;
+                            self.reset_focus_timers();
+                            audio.play(Cue::Move, up_rep);
+                        } else if !up_rep {
+                            audio.play(Cue::Edge, false);
+                        }
+                    } else if down {
+                        if row + 1 < matches.len() {
+                            row += 1;
+                            self.reset_focus_timers();
+                            audio.play(Cue::Move, down_rep);
+                        } else if !down_rep {
+                            audio.play(Cue::Edge, false);
+                        }
+                    }
+                    if let Some(app) = matches.get(row) {
+                        if confirm {
+                            self.modal = Modal::None;
+                            self.launch_app(app, host, audio);
+                            return;
+                        } else if y_btn {
+                            self.toggle_favorite_with_toast(app, audio);
+                        } else if x_btn {
+                            self.modal = Modal::AppDetails {
+                                app_id: app.id.clone(),
+                                row: 0,
+                                confirm_uninstall: false,
+                            };
+                            audio.play(Cue::Accept, false);
+                            return;
+                        }
+                    }
+                } else {
+                    row = 0;
+                }
+                self.modal = Modal::Search { filter_idx, row };
+                return;
+            }
+            Modal::ShelfManager { mut row } => {
+                if back {
+                    self.save_config();
+                    self.modal = Modal::Menu {
+                        tab: MenuTab::Library,
+                        row: 1,
+                    };
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                if select_btn {
+                    self.save_config();
+                    self.modal = Modal::None;
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                let all = self.all_shelves_for_manager();
+                let keys: Vec<String> = all.iter().map(|s| s.key.clone()).collect();
+                if all.is_empty() {
+                    self.modal = Modal::Menu {
+                        tab: MenuTab::Library,
+                        row: 1,
+                    };
+                    return;
+                }
+                row = row.min(all.len() - 1);
+                if up {
+                    if row > 0 {
+                        row -= 1;
+                        audio.play(Cue::Move, up_rep);
+                    } else if !up_rep {
+                        audio.play(Cue::Edge, false);
+                    }
+                } else if down {
+                    if row + 1 < all.len() {
+                        row += 1;
+                        audio.play(Cue::Move, down_rep);
+                    } else if !down_rep {
+                        audio.play(Cue::Edge, false);
+                    }
+                } else if confirm {
+                    let key = &keys[row];
+                    match self.config.toggle_shelf_hidden(key, &keys) {
+                        Some(_) => {
+                            self.save_config();
+                            self.rebuild_shelves_preserving_focus();
+                            audio.play(Cue::Move, false);
+                        }
+                        None => {
+                            let lang = self.lang();
+                            self.show_toast(
+                                pick(
+                                    lang,
+                                    "At least one shelf must stay visible",
+                                    "至少需要保留一个可见书架",
+                                ),
+                                true,
+                            );
+                            audio.play(Cue::Deny, false);
+                        }
+                    }
+                } else if left || l_btn {
+                    let key = keys[row].clone();
+                    if self.config.move_shelf_order(&key, -1, &keys) {
+                        row = row.saturating_sub(1);
+                        self.save_config();
+                        self.rebuild_shelves_preserving_focus();
+                        audio.play(Cue::Move, left_rep);
+                    } else if !left_rep {
+                        audio.play(Cue::Edge, false);
+                    }
+                } else if right || r_btn {
+                    let key = keys[row].clone();
+                    if self.config.move_shelf_order(&key, 1, &keys) {
+                        row = (row + 1).min(all.len() - 1);
+                        self.save_config();
+                        self.rebuild_shelves_preserving_focus();
+                        audio.play(Cue::Move, right_rep);
+                    } else if !right_rep {
+                        audio.play(Cue::Edge, false);
+                    }
+                } else if y_btn {
+                    self.config.reset_shelf_layout();
+                    self.save_config();
+                    self.rebuild_shelves_preserving_focus();
+                    row = 0;
+                    let lang = self.lang();
+                    self.show_toast(
+                        pick(
+                            lang,
+                            "Shelf order & visibility reset",
+                            "已重置书架排序与显隐",
+                        ),
+                        false,
+                    );
+                    audio.play(Cue::Reward, false);
+                }
+                self.modal = Modal::ShelfManager { row };
+                return;
+            }
+            Modal::StorePicks { mut row } => {
+                if back {
+                    self.modal = Modal::Menu {
+                        tab: MenuTab::Tools,
+                        row: 0,
+                    };
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                if select_btn {
+                    self.modal = Modal::None;
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                if x_btn {
+                    self.store.ensure_fetch(true, host.is_demo());
+                    self.glyphs_dirty = true;
+                    audio.play(Cue::Move, false);
+                }
+                let count = self.store.picks.len();
+                if count > 0 {
+                    row = row.min(count - 1);
+                    if up {
+                        if row > 0 {
+                            row -= 1;
+                            audio.play(Cue::Move, up_rep);
+                        } else if !up_rep {
+                            audio.play(Cue::Edge, false);
+                        }
+                    } else if down {
+                        if row + 1 < count {
+                            row += 1;
+                            audio.play(Cue::Move, down_rep);
+                        } else if !down_rep {
+                            audio.play(Cue::Edge, false);
+                        }
+                    } else if confirm {
+                        let repo = self.store.picks[row].repo.clone();
+                        let target = format!("store/detail/{repo}");
+                        self.modal = Modal::None;
+                        self.open_system_target(&target, host, audio);
+                        return;
+                    }
+                } else {
+                    row = 0;
+                }
+                self.modal = Modal::StorePicks { row };
+                return;
+            }
+            Modal::Files {
+                mut vol_idx,
+                mut path,
+                mut row,
+                mut confirm_rm,
+            } => {
+                if select_btn {
+                    self.modal = Modal::None;
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                if back {
+                    if !path.is_empty() {
+                        path.pop();
+                        row = 0;
+                        confirm_rm = false;
+                        if let Some(vol) = self.ext_volumes.get(vol_idx).cloned() {
+                            self.load_external_dir(host, &vol.id, &path);
+                        }
+                        audio.play(Cue::Back, false);
+                        self.modal = Modal::Files {
+                            vol_idx,
+                            path,
+                            row,
+                            confirm_rm,
+                        };
+                        return;
+                    }
+                    self.modal = Modal::Menu {
+                        tab: MenuTab::Tools,
+                        row: 1,
+                    };
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                let n_vols = self.ext_volumes.len();
+                if n_vols > 1 && (l_btn || r_btn) {
+                    vol_idx = if l_btn {
+                        (vol_idx + n_vols - 1) % n_vols
+                    } else {
+                        (vol_idx + 1) % n_vols
+                    };
+                    path.clear();
+                    row = 0;
+                    confirm_rm = false;
+                    let vid = self.ext_volumes[vol_idx].id.clone();
+                    self.load_external_dir(host, &vid, &path);
+                    audio.play(Cue::Move, false);
+                }
+                let lang = self.lang();
+                let current_vol = self.ext_volumes.get(vol_idx).cloned();
+                if let Some(vol) = current_vol {
+                    let count = self.ext_entries.len();
+                    if count > 0 {
+                        row = row.min(count - 1);
+                    } else {
+                        row = 0;
+                    }
+                    if up {
+                        confirm_rm = false;
+                        if row > 0 {
+                            row -= 1;
+                            audio.play(Cue::Move, up_rep);
+                        } else if !up_rep {
+                            audio.play(Cue::Edge, false);
+                        }
+                    } else if down {
+                        confirm_rm = false;
+                        if count > 0 && row + 1 < count {
+                            row += 1;
+                            audio.play(Cue::Move, down_rep);
+                        } else if !down_rep {
+                            audio.play(Cue::Edge, false);
+                        }
+                    } else if y_btn && host.can("fs.external") {
+                        confirm_rm = false;
+                        let mut candidate = "NewFolder".to_string();
+                        let mut suffix = 2u32;
+                        while self.ext_entries.iter().any(|e| e.name == candidate) && suffix < 99 {
+                            candidate = format!("NewFolder-{suffix}");
+                            suffix += 1;
+                        }
+                        let mut full = path.clone();
+                        full.push(candidate.clone());
+                        match host.call(
+                            "fs.external.mkdir",
+                            json!({ "volume": vol.id, "path": full.join("/") }),
+                        ) {
+                            Ok(_) => {
+                                self.load_external_dir(host, &vol.id, &path);
+                                self.show_toast(
+                                    format!(
+                                        "{}: {candidate}",
+                                        pick(lang, "Created folder", "已新建文件夹")
+                                    ),
+                                    false,
+                                );
+                                audio.play(Cue::Reward, false);
+                            }
+                            Err(e) => {
+                                self.show_toast(friendly_host_error(lang, &e), true);
+                                audio.play(Cue::Deny, false);
+                            }
+                        }
+                    } else if let Some(entry) = self.ext_entries.get(row).cloned() {
+                        if confirm {
+                            confirm_rm = false;
+                            if entry.is_dir() {
+                                path.push(entry.name);
+                                row = 0;
+                                self.load_external_dir(host, &vol.id, &path);
+                                audio.play(Cue::Accept, false);
+                            } else if entry.is_gzl() {
+                                if !host.can("packages.manage") {
+                                    self.show_toast(
+                                        permission_hint(lang, "packages.manage", host.kids_mode()),
+                                        true,
+                                    );
+                                    audio.play(Cue::Deny, false);
+                                } else {
+                                    let mut full = path.clone();
+                                    full.push(entry.name.clone());
+                                    match host.call(
+                                        "packages.install_local",
+                                        json!({
+                                            "source": "external",
+                                            "volume": vol.id,
+                                            "path": full.join("/")
+                                        }),
+                                    ) {
+                                        Ok(res) => {
+                                            let id = res["id"].as_str().unwrap_or(&entry.name);
+                                            let ver = res["version"].as_str().unwrap_or("");
+                                            self.refresh_apps(host);
+                                            self.show_toast(
+                                                format!(
+                                                    "{}: {id} v{ver}",
+                                                    pick(lang, "Installed", "已安装")
+                                                ),
+                                                false,
+                                            );
+                                            audio.play(Cue::Reward, false);
+                                        }
+                                        Err(e) => {
+                                            self.show_toast(friendly_host_error(lang, &e), true);
+                                            audio.play(Cue::Deny, false);
+                                        }
+                                    }
+                                }
+                            } else {
+                                let sz = entry
+                                    .size
+                                    .map(format_bytes)
+                                    .unwrap_or_else(|| entry.kind.clone());
+                                self.show_toast(format!("{} · {sz}", entry.name), false);
+                                audio.play(Cue::Move, false);
+                            }
+                        } else if x_btn && host.can("fs.external") {
+                            if !confirm_rm {
+                                confirm_rm = true;
+                                self.show_toast(
+                                    format!(
+                                        "{} {}",
+                                        pick(
+                                            lang,
+                                            "Press X again to delete",
+                                            "再按一次 X 确认删除"
+                                        ),
+                                        entry.name
+                                    ),
+                                    true,
+                                );
+                                audio.play(Cue::Move, false);
+                            } else {
+                                confirm_rm = false;
+                                let mut full = path.clone();
+                                full.push(entry.name.clone());
+                                match host.call(
+                                    "fs.external.rm",
+                                    json!({
+                                        "volume": vol.id,
+                                        "path": full.join("/"),
+                                        "recursive": entry.is_dir()
+                                    }),
+                                ) {
+                                    Ok(_) => {
+                                        self.load_external_dir(host, &vol.id, &path);
+                                        self.show_toast(
+                                            format!(
+                                                "{}: {}",
+                                                pick(lang, "Deleted", "已删除"),
+                                                entry.name
+                                            ),
+                                            false,
+                                        );
+                                        audio.play(Cue::Back, false);
+                                    }
+                                    Err(e) => {
+                                        self.show_toast(friendly_host_error(lang, &e), true);
+                                        audio.play(Cue::Deny, false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.modal = Modal::Files {
+                    vol_idx,
+                    path,
+                    row,
+                    confirm_rm,
+                };
+                return;
+            }
+            Modal::Saves {
+                mut row,
+                mut confirm_clear,
+            } => {
+                if back {
+                    self.modal = Modal::Menu {
+                        tab: MenuTab::Tools,
+                        row: 2,
+                    };
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                if select_btn {
+                    self.modal = Modal::None;
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                let lang = self.lang();
+                let count = self.saves_list.len();
+                if count > 0 {
+                    row = row.min(count - 1);
+                    if up {
+                        confirm_clear = false;
+                        if row > 0 {
+                            row -= 1;
+                            audio.play(Cue::Move, up_rep);
+                        } else if !up_rep {
+                            audio.play(Cue::Edge, false);
+                        }
+                    } else if down {
+                        confirm_clear = false;
+                        if row + 1 < count {
+                            row += 1;
+                            audio.play(Cue::Move, down_rep);
+                        } else if !down_rep {
+                            audio.play(Cue::Edge, false);
+                        }
+                    } else if let Some(entry) = self.saves_list.get(row).cloned() {
+                        let zip_rel = format!("backups/{}.zip", entry.app_id);
+                        if confirm {
+                            confirm_clear = false;
+                            match host.call(
+                                "saves.export",
+                                json!({ "app_id": entry.app_id, "dest_in_home": zip_rel }),
+                            ) {
+                                Ok(res) => {
+                                    let bytes = res["bytes"].as_u64().unwrap_or(entry.bytes);
+                                    self.show_toast(
+                                        format!(
+                                            "{}: {zip_rel} ({})",
+                                            pick(lang, "Backed up", "已备份存档"),
+                                            format_bytes(bytes)
+                                        ),
+                                        false,
+                                    );
+                                    audio.play(Cue::Reward, false);
+                                }
+                                Err(e) => {
+                                    self.show_toast(friendly_host_error(lang, &e), true);
+                                    audio.play(Cue::Deny, false);
+                                }
+                            }
+                        } else if y_btn {
+                            confirm_clear = false;
+                            match host.call(
+                                "saves.import",
+                                json!({ "app_id": entry.app_id, "src_in_home": zip_rel }),
+                            ) {
+                                Ok(res) => {
+                                    let files = res["restored_files"].as_u64().unwrap_or(0);
+                                    self.load_saves(host);
+                                    self.show_toast(
+                                        format!(
+                                            "{}: {} ({files})",
+                                            pick(lang, "Restored", "已恢复存档"),
+                                            entry.name
+                                        ),
+                                        false,
+                                    );
+                                    audio.play(Cue::Reward, false);
+                                }
+                                Err(e) => {
+                                    self.show_toast(friendly_host_error(lang, &e), true);
+                                    audio.play(Cue::Deny, false);
+                                }
+                            }
+                        } else if x_btn {
+                            if !confirm_clear {
+                                confirm_clear = true;
+                                self.show_toast(
+                                    format!(
+                                        "{} {}",
+                                        pick(
+                                            lang,
+                                            "Press X again to clear saves for",
+                                            "再按一次 X 确认清空存档："
+                                        ),
+                                        entry.name
+                                    ),
+                                    true,
+                                );
+                                audio.play(Cue::Move, false);
+                            } else {
+                                confirm_clear = false;
+                                match host.call("saves.clear", json!({ "app_id": entry.app_id })) {
+                                    Ok(res) => {
+                                        let cleared = res["cleared_bytes"].as_u64().unwrap_or(0);
+                                        self.load_saves(host);
+                                        self.show_toast(
+                                            format!(
+                                                "{}: {} ({})",
+                                                pick(lang, "Cleared saves", "已清空存档"),
+                                                entry.name,
+                                                format_bytes(cleared)
+                                            ),
+                                            false,
+                                        );
+                                        audio.play(Cue::Back, false);
+                                    }
+                                    Err(e) => {
+                                        self.show_toast(friendly_host_error(lang, &e), true);
+                                        audio.play(Cue::Deny, false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    row = 0;
+                }
+                self.modal = Modal::Saves { row, confirm_clear };
+                return;
+            }
+            Modal::Storage {
+                mut row,
+                mut confirm_uninstall,
+            } => {
+                if back {
+                    self.modal = Modal::Menu {
+                        tab: MenuTab::Tools,
+                        row: 3,
+                    };
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                if select_btn {
+                    self.modal = Modal::None;
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                if y_btn {
+                    confirm_uninstall = false;
+                    self.load_storage(host);
+                    audio.play(Cue::Move, false);
+                }
+                let lang = self.lang();
+                let count = self.storage_info.as_ref().map_or(0, |s| s.apps.len());
+                if count > 0 {
+                    row = row.min(count - 1);
+                    if up {
+                        confirm_uninstall = false;
+                        if row > 0 {
+                            row -= 1;
+                            audio.play(Cue::Move, up_rep);
+                        } else if !up_rep {
+                            audio.play(Cue::Edge, false);
+                        }
+                    } else if down {
+                        confirm_uninstall = false;
+                        if row + 1 < count {
+                            row += 1;
+                            audio.play(Cue::Move, down_rep);
+                        } else if !down_rep {
+                            audio.play(Cue::Edge, false);
+                        }
+                    } else if let Some(pkg) = self
+                        .storage_info
+                        .as_ref()
+                        .and_then(|s| s.apps.get(row))
+                        .cloned()
+                    {
+                        if confirm {
+                            confirm_uninstall = false;
+                            if let Some(app) =
+                                self.raw_apps.iter().find(|a| a.id == pkg.id).cloned()
+                            {
+                                self.modal = Modal::AppDetails {
+                                    app_id: app.id,
+                                    row: 0,
+                                    confirm_uninstall: false,
+                                };
+                                audio.play(Cue::Accept, false);
+                                return;
+                            }
+                        } else if x_btn {
+                            if !confirm_uninstall {
+                                confirm_uninstall = true;
+                                let display = self.app_display_name(&pkg.id);
+                                self.show_toast(
+                                    format!(
+                                        "{} {display}",
+                                        pick(
+                                            lang,
+                                            "Press X again to uninstall",
+                                            "再按一次 X 确认卸载"
+                                        )
+                                    ),
+                                    true,
+                                );
+                                audio.play(Cue::Move, false);
+                            } else {
+                                confirm_uninstall = false;
+                                self.uninstall_package(&pkg.id, host, audio);
+                                self.load_storage(host);
+                            }
+                        }
+                    }
+                } else {
+                    row = 0;
+                }
+                self.modal = Modal::Storage {
+                    row,
+                    confirm_uninstall,
+                };
+                return;
+            }
+            Modal::Downloads { mut row } => {
+                if back {
+                    self.modal = Modal::Menu {
+                        tab: MenuTab::Tools,
+                        row: 4,
+                    };
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                if select_btn {
+                    self.modal = Modal::None;
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                if y_btn {
+                    self.refresh_downloads(host);
+                    audio.play(Cue::Move, false);
+                }
+                let lang = self.lang();
+                let count = self.downloads.len();
+                if count > 0 {
+                    row = row.min(count - 1);
+                    if up {
+                        if row > 0 {
+                            row -= 1;
+                            audio.play(Cue::Move, up_rep);
+                        } else if !up_rep {
+                            audio.play(Cue::Edge, false);
+                        }
+                    } else if down {
+                        if row + 1 < count {
+                            row += 1;
+                            audio.play(Cue::Move, down_rep);
+                        } else if !down_rep {
+                            audio.play(Cue::Edge, false);
+                        }
+                    } else if x_btn {
+                        let job = self.downloads[row].clone();
+                        if !job.can_cancel {
+                            self.show_toast(
+                                pick(
+                                    lang,
+                                    "This download cannot be cancelled now",
+                                    "该下载任务当前无法取消",
+                                ),
+                                true,
+                            );
+                            audio.play(Cue::Deny, false);
+                        } else {
+                            match host.call("downloads.cancel", json!({ "id": job.id })) {
+                                Ok(_) => {
+                                    self.refresh_downloads(host);
+                                    self.show_toast(
+                                        format!(
+                                            "{}: {}",
+                                            pick(lang, "Cancelled", "已取消下载"),
+                                            job.name
+                                        ),
+                                        false,
+                                    );
+                                    audio.play(Cue::Back, false);
+                                }
+                                Err(e) => {
+                                    self.show_toast(friendly_host_error(lang, &e), true);
+                                    audio.play(Cue::Deny, false);
+                                }
+                            }
+                        }
+                    }
+                } else if confirm && host.can("system.open") && !host.kids_mode() {
+                    self.modal = Modal::None;
+                    self.open_system_target("store", host, audio);
+                    return;
+                }
+                self.modal = Modal::Downloads { row };
+                return;
+            }
+            Modal::Services { mut row } => {
+                if back {
+                    self.modal = Modal::Menu {
+                        tab: MenuTab::Tools,
+                        row: 5,
+                    };
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                if select_btn {
+                    self.modal = Modal::None;
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                let svcs: Vec<AppItem> = self.installed_services().into_iter().cloned().collect();
+                if y_btn && host.can("system.open") && !host.kids_mode() {
+                    self.modal = Modal::None;
+                    self.open_system_target("services", host, audio);
+                    return;
+                }
+                if !svcs.is_empty() {
+                    row = row.min(svcs.len() - 1);
+                    if up {
+                        if row > 0 {
+                            row -= 1;
+                            audio.play(Cue::Move, up_rep);
+                        } else if !up_rep {
+                            audio.play(Cue::Edge, false);
+                        }
+                    } else if down {
+                        if row + 1 < svcs.len() {
+                            row += 1;
+                            audio.play(Cue::Move, down_rep);
+                        } else if !down_rep {
+                            audio.play(Cue::Edge, false);
+                        }
+                    } else if confirm {
+                        let target = format!("service_detail/{}", svcs[row].id);
+                        self.modal = Modal::None;
+                        self.open_system_target(&target, host, audio);
+                        return;
+                    }
+                } else {
+                    row = 0;
+                }
+                self.modal = Modal::Services { row };
+                return;
+            }
+            Modal::Permissions { mut row } => {
+                if back {
+                    self.modal = Modal::Menu {
+                        tab: MenuTab::About,
+                        row: 1,
+                    };
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                if select_btn {
+                    self.modal = Modal::None;
+                    audio.play(Cue::Back, false);
+                    return;
+                }
+                let count = ALL_PERMISSIONS.len();
+                row = row.min(count - 1);
+                if up {
+                    if row > 0 {
+                        row -= 1;
+                        audio.play(Cue::Move, up_rep);
+                    } else if !up_rep {
+                        audio.play(Cue::Edge, false);
+                    }
+                } else if down {
+                    if row + 1 < count {
+                        row += 1;
+                        audio.play(Cue::Move, down_rep);
+                    } else if !down_rep {
+                        audio.play(Cue::Edge, false);
+                    }
+                } else if confirm {
+                    let target = format!("app_detail/{}", host.self_app_id());
+                    self.modal = Modal::None;
+                    self.open_system_target(&target, host, audio);
+                    return;
+                }
+                self.modal = Modal::Permissions { row };
+                return;
+            }
             Modal::Licenses { page } => {
                 let pages = i18n::license_pages(self.lang());
                 let total = pages.len().max(1);
                 if back || select_btn {
                     self.modal = Modal::Menu {
                         tab: MenuTab::About,
-                        row: 1,
+                        row: 2,
                     };
                     audio.play(Cue::Back, false);
                 } else if left || l_btn {
@@ -550,7 +1666,7 @@ impl AppState {
                     } else if confirm {
                         self.modal = Modal::Menu {
                             tab: MenuTab::About,
-                            row: 1,
+                            row: 2,
                         };
                         audio.play(Cue::Back, false);
                     } else if !right_rep {
@@ -620,7 +1736,11 @@ impl AppState {
                 self.modal = Modal::ThemeEditor { row };
                 return;
             }
-            Modal::AppDetails { app_id, mut row } => {
+            Modal::AppDetails {
+                app_id,
+                mut row,
+                mut confirm_uninstall,
+            } => {
                 let Some(app) = self.raw_apps.iter().find(|a| a.id == app_id).cloned() else {
                     self.modal = Modal::None;
                     return;
@@ -632,6 +1752,7 @@ impl AppState {
                     return;
                 }
                 if up {
+                    confirm_uninstall = false;
                     if row > 0 {
                         row -= 1;
                         audio.play(Cue::Move, up_rep);
@@ -640,6 +1761,7 @@ impl AppState {
                     }
                 }
                 if down {
+                    confirm_uninstall = false;
                     if row + 1 < rows.len() {
                         row += 1;
                         audio.play(Cue::Move, down_rep);
@@ -647,7 +1769,8 @@ impl AppState {
                         audio.play(Cue::Edge, false);
                     }
                 }
-                if confirm && let Some((_, action_id)) = rows.get(row) {
+                if confirm && let Some((_, action_id, _)) = rows.get(row) {
+                    let lang = self.lang();
                     match *action_id {
                         "launch" => {
                             self.modal = Modal::None;
@@ -655,10 +1778,31 @@ impl AppState {
                             return;
                         }
                         "favorite" => {
-                            let fav = self.config.toggle_favorite(&app.id);
-                            self.save_config();
-                            self.rebuild_shelves_preserving_focus();
-                            audio.play(if fav { Cue::Reward } else { Cue::Back }, false);
+                            self.toggle_favorite_with_toast(&app, audio);
+                        }
+                        "export_save" => {
+                            let dest = format!("backups/{}.zip", app.id);
+                            match host.call(
+                                "saves.export",
+                                json!({ "app_id": app.id, "dest_in_home": dest }),
+                            ) {
+                                Ok(res) => {
+                                    let bytes = res["bytes"].as_u64().unwrap_or(0);
+                                    self.show_toast(
+                                        format!(
+                                            "{}: {dest} ({})",
+                                            pick(lang, "Save backed up", "已备份存档"),
+                                            format_bytes(bytes)
+                                        ),
+                                        false,
+                                    );
+                                    audio.play(Cue::Reward, false);
+                                }
+                                Err(e) => {
+                                    self.show_toast(friendly_host_error(lang, &e), true);
+                                    audio.play(Cue::Deny, false);
+                                }
+                            }
                         }
                         "sys_detail" => {
                             let target = format!("app_detail/{}", app.id);
@@ -671,10 +1815,36 @@ impl AppState {
                             self.open_system_target("store/updates", host, audio);
                             return;
                         }
+                        "uninstall" => {
+                            if !confirm_uninstall {
+                                confirm_uninstall = true;
+                                self.show_toast(
+                                    format!(
+                                        "{} {}",
+                                        pick(
+                                            lang,
+                                            "Press A again to uninstall",
+                                            "再按一次 A 确认卸载"
+                                        ),
+                                        app.display_name(lang.is_zh())
+                                    ),
+                                    true,
+                                );
+                                audio.play(Cue::Move, false);
+                            } else {
+                                self.modal = Modal::None;
+                                self.uninstall_package(&app.id, host, audio);
+                                return;
+                            }
+                        }
                         _ => {}
                     }
                 }
-                self.modal = Modal::AppDetails { app_id, row };
+                self.modal = Modal::AppDetails {
+                    app_id,
+                    row,
+                    confirm_uninstall,
+                };
                 return;
             }
             Modal::Menu { mut tab, mut row } => {
@@ -751,6 +1921,15 @@ impl AppState {
 
         match self.screen {
             Screen::Home => {
+                if x_btn && self.installed_apps_count() > 0 {
+                    self.modal = Modal::Search {
+                        filter_idx: 0,
+                        row: 0,
+                    };
+                    self.reset_focus_timers();
+                    audio.play(Cue::Accept, false);
+                    return;
+                }
                 let count = self.shelves.len();
                 if count == 0 {
                     return;
@@ -830,16 +2009,12 @@ impl AppState {
                         self.should_exit = true;
                     }
                 } else if y_btn {
-                    // Quick jump to Store on Y from Home if permitted.
-                    if host.can("system.open") && !host.kids_mode() && !host.is_preview() {
-                        self.open_system_target("store", host, audio);
-                    } else {
-                        self.modal = Modal::Menu {
-                            tab: MenuTab::About,
-                            row: 0,
-                        };
-                        audio.play(Cue::Accept, false);
-                    }
+                    // Quick open Tools / Store Picks on Y from Home.
+                    self.modal = Modal::Menu {
+                        tab: MenuTab::Tools,
+                        row: 0,
+                    };
+                    audio.play(Cue::Accept, false);
                 }
             }
             Screen::Shelf => {
@@ -945,33 +2120,68 @@ impl AppState {
                         self.modal = Modal::AppDetails {
                             app_id: app.id,
                             row: 0,
+                            confirm_uninstall: false,
                         };
                         audio.play(Cue::Accept, false);
                     } else if y_btn {
-                        let fav = self.config.toggle_favorite(&app.id);
-                        self.save_config();
-                        self.rebuild_shelves_preserving_focus();
-                        let lang = self.lang();
-                        let name = app.display_name(lang.is_zh());
-                        let msg = if fav {
-                            format!(
-                                "{} — {}",
-                                name,
-                                pick(lang, "Added to Favorites", "已加入收藏")
-                            )
-                        } else {
-                            format!(
-                                "{} — {}",
-                                name,
-                                pick(lang, "Removed from Favorites", "已取消收藏")
-                            )
-                        };
-                        self.show_toast(msg, false);
-                        audio.play(if fav { Cue::Reward } else { Cue::Back }, false);
+                        self.toggle_favorite_with_toast(&app, audio);
                     }
                 }
             }
         }
+    }
+
+    fn toggle_favorite_with_toast(&mut self, app: &AppItem, audio: &mut AudioEngine) {
+        let fav = self.config.toggle_favorite(&app.id);
+        self.save_config();
+        self.rebuild_shelves_preserving_focus();
+        let lang = self.lang();
+        let name = app.display_name(lang.is_zh());
+        let msg = if fav {
+            format!(
+                "{} — {}",
+                name,
+                pick(lang, "Added to Favorites", "已加入收藏")
+            )
+        } else {
+            format!(
+                "{} — {}",
+                name,
+                pick(lang, "Removed from Favorites", "已取消收藏")
+            )
+        };
+        self.show_toast(msg, false);
+        audio.play(if fav { Cue::Reward } else { Cue::Back }, false);
+    }
+
+    fn uninstall_package(&mut self, app_id: &str, host: &mut HostClient, audio: &mut AudioEngine) {
+        let lang = self.lang();
+        let name = self.app_display_name(app_id);
+        match host.call("packages.uninstall", json!({ "id": app_id })) {
+            Ok(_) => {
+                self.config.favorites.remove(app_id);
+                self.save_config();
+                self.refresh_apps(host);
+                self.show_toast(
+                    format!("{}: {name}", pick(lang, "Uninstalled", "已卸载")),
+                    false,
+                );
+                audio.play(Cue::Back, false);
+            }
+            Err(e) => {
+                self.show_toast(friendly_host_error(lang, &e), true);
+                audio.play(Cue::Deny, false);
+            }
+        }
+    }
+
+    pub fn app_display_name(&self, app_id: &str) -> String {
+        let zh = self.lang().is_zh();
+        self.raw_apps
+            .iter()
+            .find(|a| a.id == app_id)
+            .map(|a| a.display_name(zh).to_string())
+            .unwrap_or_else(|| app_id.to_string())
     }
 
     fn reset_focus_timers(&mut self) {
@@ -1029,7 +2239,7 @@ impl AppState {
             }
             Err(e) => {
                 audio.play(Cue::Deny, false);
-                self.show_toast(e.to_string(), true);
+                self.show_toast(friendly_host_error(lang, &e), true);
             }
         }
     }
@@ -1072,16 +2282,17 @@ impl AppState {
             }
             Err(e) => {
                 audio.play(Cue::Deny, false);
-                self.show_toast(e.to_string(), true);
+                self.show_toast(friendly_host_error(lang, &e), true);
             }
         }
     }
 
+    /// Returns `(label, action_id, destructive)` rows for `Modal::AppDetails`.
     pub fn app_detail_actions(
         &self,
         app: &AppItem,
         host: &HostClient,
-    ) -> Vec<(String, &'static str)> {
+    ) -> Vec<(String, &'static str, bool)> {
         let lang = self.lang();
         let is_fav = self.config.favorites.contains(&app.id);
         let mut rows = vec![
@@ -1092,6 +2303,7 @@ impl AppState {
                     pick(lang, "Launch App", "启动应用").into()
                 },
                 "launch",
+                false,
             ),
             (
                 if is_fav {
@@ -1100,19 +2312,36 @@ impl AppState {
                     pick(lang, "Add to Favorites", "加入收藏").into()
                 },
                 "favorite",
+                false,
             ),
         ];
+        if host.can("saves.manage") && !host.is_preview() && !host.kids_mode() {
+            rows.push((
+                pick(lang, "Export Save Backup (.zip)", "备份应用存档（.zip）").into(),
+                "export_save",
+                false,
+            ));
+        }
         if host.can("system.open") && !host.kids_mode() {
             rows.push((
-                pick(lang, "Open System App Details", "打开系统应用详情").into(),
+                pick(lang, "System App Details", "系统应用详情").into(),
                 "sys_detail",
+                false,
             ));
             if app.has_update {
                 rows.push((
                     pick(lang, "Open Store Updates", "前往商店更新").into(),
                     "updates",
+                    false,
                 ));
             }
+        }
+        if host.can("packages.manage") && !host.is_preview() && !host.kids_mode() {
+            rows.push((
+                pick(lang, "Uninstall App", "卸载应用").into(),
+                "uninstall",
+                true,
+            ));
         }
         rows
     }
@@ -1125,6 +2354,20 @@ impl AppState {
 
         match tab {
             MenuTab::Library => vec![
+                MenuRow {
+                    label: pick(lang, "Quick Search (A–Z)", "A–Z 快速检索").into(),
+                    value: format!("{} ›", self.installed_apps_count()),
+                    action: MenuAction::OpenSearch,
+                    enabled: self.installed_apps_count() > 0,
+                    destructive: false,
+                },
+                MenuRow {
+                    label: pick(lang, "Manage Shelves", "管理书架排序与显隐").into(),
+                    value: format!("{} ›", self.shelves.len()),
+                    action: MenuAction::OpenShelfManager,
+                    enabled: !self.raw_apps.is_empty(),
+                    destructive: false,
+                },
                 MenuRow {
                     label: pick(lang, "Home Screen", "首页布局").into(),
                     value: home_layout_name(lang, self.config.home_layout).into(),
@@ -1160,11 +2403,18 @@ impl AppState {
                     enabled: true,
                     destructive: false,
                 },
+                MenuRow {
+                    label: pick(lang, "Refresh Library", "刷新应用库").into(),
+                    value: "›".into(),
+                    action: MenuAction::RefreshLibrary,
+                    enabled: host.can("apps.read"),
+                    destructive: false,
+                },
             ],
             MenuTab::Display => {
                 let mut rows = vec![
                     MenuRow {
-                        label: pick(lang, "Theme & Live Preview", "主题配色与实时预览").into(),
+                        label: pick(lang, "Theme & Live Preview", "主题配色与预览").into(),
                         value: format!(
                             "{} · {} ›",
                             accent_name(lang, self.config.accent),
@@ -1217,60 +2467,31 @@ impl AppState {
                 });
                 rows
             }
-            MenuTab::Sound => vec![
-                MenuRow {
-                    label: pick(lang, "Device Volume", "设备音量").into(),
-                    value: if self.status.muted {
-                        pick(lang, "Muted", "已静音").into()
-                    } else {
-                        format!("{}%", self.status.volume)
+            MenuTab::Sound => {
+                let mut rows = vec![
+                    MenuRow {
+                        label: pick(lang, "Device Volume", "设备音量").into(),
+                        value: if self.status.muted {
+                            pick(lang, "Muted", "已静音").into()
+                        } else {
+                            format!("{}%", self.status.volume)
+                        },
+                        action: MenuAction::DeviceVolume,
+                        enabled: can_ctrl,
+                        destructive: false,
                     },
-                    action: MenuAction::DeviceVolume,
-                    enabled: can_ctrl,
-                    destructive: false,
-                },
-                MenuRow {
-                    label: pick(lang, "Mute Output", "静音输出").into(),
-                    value: on_off(lang, self.status.muted).into(),
-                    action: MenuAction::DeviceMute,
-                    enabled: can_ctrl,
-                    destructive: false,
-                },
-                MenuRow {
-                    label: pick(lang, "Interface Sound", "界面音效").into(),
-                    value: sound_voice_name(lang, self.config.sound_voice).into(),
-                    action: MenuAction::SoundVoice,
-                    enabled: true,
-                    destructive: false,
-                },
-                MenuRow {
-                    label: pick(lang, "Menu Music (CC0 8-bit)", "菜单背景音乐（CC0）").into(),
-                    value: on_off(lang, self.config.bgm_enabled).into(),
-                    action: MenuAction::BgmEnabled,
-                    enabled: true,
-                    destructive: false,
-                },
-                MenuRow {
-                    label: pick(lang, "Music Volume", "音乐音量").into(),
-                    value: format!("{}%", self.config.bgm_volume),
-                    action: MenuAction::BgmVolume,
-                    enabled: self.config.bgm_enabled,
-                    destructive: false,
-                },
-                MenuRow {
-                    label: pick(lang, "Current Track", "当前曲目").into(),
-                    value: audio.track_label(self.config.bgm_track),
-                    action: MenuAction::BgmTrack,
-                    enabled: self.config.bgm_enabled && !audio.tracks.is_empty(),
-                    destructive: false,
-                },
-            ],
-            MenuTab::System => {
-                let mut rows = Vec::new();
+                    MenuRow {
+                        label: pick(lang, "Mute Output", "静音输出").into(),
+                        value: on_off(lang, self.status.muted).into(),
+                        action: MenuAction::DeviceMute,
+                        enabled: can_ctrl,
+                        destructive: false,
+                    },
+                ];
                 if let Some(np) = &self.status.now_playing {
                     rows.push(MenuRow {
                         label: format!("Now: {}", np.title),
-                        value: if np.state == "playing" {
+                        value: if np.playing {
                             pick(lang, "Pause", "暂停").into()
                         } else {
                             pick(lang, "Play", "播放").into()
@@ -1279,21 +2500,144 @@ impl AppState {
                         enabled: can_ctrl && !kids,
                         destructive: false,
                     });
-                    if can_sys && !kids {
-                        rows.push(MenuRow {
-                            label: pick(lang, "Now Playing", "正在播放").into(),
-                            value: "›".into(),
-                            action: MenuAction::NowPlayingOpen,
-                            enabled: true,
-                            destructive: false,
-                        });
+                    rows.push(MenuRow {
+                        label: pick(lang, "Media Track", "切歌与停止").into(),
+                        value: pick(lang, "< Prev · Next > · Stop", "< 上首 · 下首 > · 停止")
+                            .into(),
+                        action: MenuAction::NowPlayingTrack,
+                        enabled: can_ctrl && !kids,
+                        destructive: false,
+                    });
+                    rows.push(MenuRow {
+                        label: pick(lang, "Media Volume", "媒体音量").into(),
+                        value: format!("{}%", np.volume),
+                        action: MenuAction::NowPlayingVolume,
+                        enabled: can_ctrl && !kids,
+                        destructive: false,
+                    });
+                }
+                rows.push(MenuRow {
+                    label: pick(lang, "Interface Sound", "界面音效").into(),
+                    value: sound_voice_name(lang, self.config.sound_voice).into(),
+                    action: MenuAction::SoundVoice,
+                    enabled: true,
+                    destructive: false,
+                });
+                rows.push(MenuRow {
+                    label: pick(lang, "Menu Music (CC0 8-bit)", "菜单音乐（CC0）").into(),
+                    value: on_off(lang, self.config.bgm_enabled).into(),
+                    action: MenuAction::BgmEnabled,
+                    enabled: true,
+                    destructive: false,
+                });
+                rows.push(MenuRow {
+                    label: pick(lang, "Music Volume", "音乐音量").into(),
+                    value: format!("{}%", self.config.bgm_volume),
+                    action: MenuAction::BgmVolume,
+                    enabled: self.config.bgm_enabled,
+                    destructive: false,
+                });
+                rows.push(MenuRow {
+                    label: pick(lang, "Current Track", "当前曲目").into(),
+                    value: audio.track_label(self.config.bgm_track),
+                    action: MenuAction::BgmTrack,
+                    enabled: self.config.bgm_enabled && !audio.tracks.is_empty(),
+                    destructive: false,
+                });
+                rows
+            }
+            MenuTab::Tools => {
+                let perm_badge = |granted: bool| -> String {
+                    if granted {
+                        "›".into()
+                    } else if kids {
+                        pick(lang, "Kids Lock ›", "儿童模式限制 ›").into()
+                    } else {
+                        pick(lang, "Perm Off ›", "未授权 ›").into()
                     }
+                };
+                let svc_count = self.installed_services().len();
+                let running_svcs = self
+                    .installed_services()
+                    .iter()
+                    .filter(|s| s.running)
+                    .count();
+                vec![
+                    MenuRow {
+                        label: pick(lang, "Store Picks & Discover", "商店精选发现").into(),
+                        value: if self.store.picks.is_empty() {
+                            pick(lang, "Browse ›", "查看 ›").into()
+                        } else {
+                            format!("{} ›", self.store.picks.len())
+                        },
+                        action: MenuAction::OpenStorePicks,
+                        enabled: !kids,
+                        destructive: false,
+                    },
+                    MenuRow {
+                        label: pick(lang, "External Files & .gzl", "外置存储与 .gzl 安装").into(),
+                        value: perm_badge(host.can("fs.external")),
+                        action: MenuAction::OpenFiles,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    MenuRow {
+                        label: pick(lang, "Save Vault (Backup)", "存档保险箱（备份/恢复）").into(),
+                        value: perm_badge(host.can("saves.manage")),
+                        action: MenuAction::OpenSaves,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    MenuRow {
+                        label: pick(lang, "Storage & Packages", "存储空间与卸载").into(),
+                        value: perm_badge(host.can("packages.manage")),
+                        action: MenuAction::OpenStorage,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    MenuRow {
+                        label: pick(lang, "Downloads Queue", "下载队列").into(),
+                        value: if self.downloads.is_empty() {
+                            pick(lang, "Idle ›", "空闲 ›").into()
+                        } else {
+                            format!("{} ›", self.downloads.len())
+                        },
+                        action: MenuAction::OpenDownloads,
+                        enabled: host.can("status.read"),
+                        destructive: false,
+                    },
+                    MenuRow {
+                        label: pick(lang, "Background Services", "后台服务状态").into(),
+                        value: format!("{running_svcs}/{svc_count} ›"),
+                        action: MenuAction::OpenServicesList,
+                        enabled: !kids,
+                        destructive: false,
+                    },
+                ]
+            }
+            MenuTab::System => {
+                let mut rows = Vec::new();
+                if self.status.now_playing.is_some() && can_sys && !kids {
+                    rows.push(MenuRow {
+                        label: pick(lang, "Now Playing Screen", "正在播放页面").into(),
+                        value: "›".into(),
+                        action: MenuAction::NowPlayingOpen,
+                        enabled: true,
+                        destructive: false,
+                    });
                 }
                 if !kids {
                     rows.push(MenuRow {
                         label: pick(lang, "Gizlet Store", "质子商店").into(),
                         value: "›".into(),
                         action: MenuAction::OpenStore,
+                        enabled: can_sys,
+                        destructive: false,
+                    });
+                    rows.push(MenuRow {
+                        label: pick(lang, "Store Search", "商店搜索").into(),
+                        value: "›".into(),
+                        action: MenuAction::OpenStoreSearch,
                         enabled: can_sys,
                         destructive: false,
                     });
@@ -1317,9 +2661,9 @@ impl AppState {
                         destructive: false,
                     });
                     rows.push(MenuRow {
-                        label: pick(lang, "Background Services", "后台服务").into(),
+                        label: pick(lang, "System Services", "系统服务管理").into(),
                         value: "›".into(),
-                        action: MenuAction::OpenServices,
+                        action: MenuAction::OpenServicesSystem,
                         enabled: can_sys,
                         destructive: false,
                     });
@@ -1354,53 +2698,61 @@ impl AppState {
                 });
                 rows
             }
-            MenuTab::About => vec![
-                MenuRow {
-                    label: pick(
-                        lang,
-                        "Welcome & Upstream Intro",
-                        "欢迎页与 ZyperOS 来源介绍",
-                    )
-                    .into(),
-                    value: "›".into(),
-                    action: MenuAction::ShowWelcome,
-                    enabled: true,
-                    destructive: false,
-                },
-                MenuRow {
-                    label: pick(
-                        lang,
-                        "Licenses & NOTICE (GPL-3.0)",
-                        "开源协议与声明（GPL-3.0）",
-                    )
-                    .into(),
-                    value: "›".into(),
-                    action: MenuAction::OpenLicenses,
-                    enabled: true,
-                    destructive: false,
-                },
-                MenuRow {
-                    label: pick(lang, "Upstream Website", "上游项目网站").into(),
-                    value: "https://zyperos.com".into(),
-                    action: MenuAction::Noop,
-                    enabled: true,
-                    destructive: false,
-                },
-                MenuRow {
-                    label: pick(lang, "Version", "版本号").into(),
-                    value: format!("v{}", env!("SHELF_LAUNCHER_VERSION")),
-                    action: MenuAction::Noop,
-                    enabled: true,
-                    destructive: false,
-                },
-                MenuRow {
-                    label: pick(lang, "Installed Library", "已装应用数").into(),
-                    value: format!("{}", self.raw_apps.len()),
-                    action: MenuAction::Noop,
-                    enabled: true,
-                    destructive: false,
-                },
-            ],
+            MenuTab::About => {
+                let granted = ALL_PERMISSIONS
+                    .iter()
+                    .filter(|(p, _, _)| host.can(p))
+                    .count();
+                vec![
+                    MenuRow {
+                        label: pick(lang, "Welcome & ZyperOS QR", "欢迎页与 ZyperOS 二维码").into(),
+                        value: "›".into(),
+                        action: MenuAction::ShowWelcome,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    MenuRow {
+                        label: pick(lang, "Host Permissions", "主机代理权限状态").into(),
+                        value: format!("{granted}/{} ›", ALL_PERMISSIONS.len()),
+                        action: MenuAction::OpenPermissions,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    MenuRow {
+                        label: pick(
+                            lang,
+                            "Licenses & NOTICE (GPL-3.0)",
+                            "开源协议与声明（GPL-3.0）",
+                        )
+                        .into(),
+                        value: "›".into(),
+                        action: MenuAction::OpenLicenses,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    MenuRow {
+                        label: pick(lang, "Upstream Website", "上游项目网站").into(),
+                        value: "https://zyperos.com".into(),
+                        action: MenuAction::Noop,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    MenuRow {
+                        label: pick(lang, "Version", "版本号").into(),
+                        value: format!("v{}", env!("SHELF_LAUNCHER_VERSION")),
+                        action: MenuAction::Noop,
+                        enabled: true,
+                        destructive: false,
+                    },
+                    MenuRow {
+                        label: pick(lang, "Installed Library", "已装应用数").into(),
+                        value: format!("{}", self.installed_apps_count()),
+                        action: MenuAction::Noop,
+                        enabled: true,
+                        destructive: false,
+                    },
+                ]
+            }
         }
     }
 
@@ -1415,7 +2767,24 @@ impl AppState {
         host: &mut HostClient,
         audio: &mut AudioEngine,
     ) {
+        let lang = self.lang();
         match action {
+            MenuAction::OpenSearch => {
+                if confirm {
+                    self.modal = Modal::Search {
+                        filter_idx: 0,
+                        row: 0,
+                    };
+                    self.reset_focus_timers();
+                    audio.play(Cue::Accept, false);
+                }
+            }
+            MenuAction::OpenShelfManager => {
+                if confirm {
+                    self.modal = Modal::ShelfManager { row: 0 };
+                    audio.play(Cue::Accept, false);
+                }
+            }
             MenuAction::HomeLayout => {
                 self.config.home_layout = self.config.home_layout.step(delta);
                 self.save_config();
@@ -1443,6 +2812,20 @@ impl AppState {
                 self.save_config();
                 self.rebuild_shelves_preserving_focus();
                 audio.play(Cue::Move, held_rep);
+            }
+            MenuAction::RefreshLibrary => {
+                if confirm {
+                    self.refresh_apps(host);
+                    self.show_toast(
+                        format!(
+                            "{} ({})",
+                            pick(lang, "Library refreshed", "已刷新应用库"),
+                            self.installed_apps_count()
+                        ),
+                        false,
+                    );
+                    audio.play(Cue::Reward, false);
+                }
             }
             MenuAction::OpenThemeEditor => {
                 if confirm {
@@ -1482,6 +2865,7 @@ impl AppState {
                     .is_ok()
                 {
                     self.status.brightness = next;
+                    self.show_osd(pick(lang, "Brightness", "亮度"), next, false);
                     audio.play(Cue::Move, held_rep);
                 } else {
                     audio.play(Cue::Deny, false);
@@ -1509,6 +2893,7 @@ impl AppState {
                     if next > 0 {
                         self.status.muted = false;
                     }
+                    self.show_osd(pick(lang, "Volume", "音量"), next, self.status.muted);
                     audio.play(Cue::Move, held_rep);
                 } else {
                     audio.play(Cue::Deny, false);
@@ -1521,9 +2906,64 @@ impl AppState {
                     .is_ok()
                 {
                     self.status.muted = next;
+                    self.show_osd(pick(lang, "Volume", "音量"), self.status.volume, next);
                     audio.play(Cue::Move, held_rep);
                 } else {
                     audio.play(Cue::Deny, false);
+                }
+            }
+            MenuAction::NowPlayingToggle => {
+                if confirm && let Some(np) = self.status.now_playing.clone() {
+                    let cmd = if np.playing { "pause" } else { "play" };
+                    if host
+                        .call("media.command", json!({ "id": np.id, "command": cmd }))
+                        .is_ok()
+                    {
+                        if let Some(cur) = &mut self.status.now_playing {
+                            cur.playing = cmd == "play";
+                            cur.state = if cur.playing { "playing" } else { "paused" }.into();
+                        }
+                        audio.play(Cue::Accept, false);
+                    } else {
+                        audio.play(Cue::Deny, false);
+                    }
+                }
+            }
+            MenuAction::NowPlayingTrack => {
+                if let Some(np) = self.status.now_playing.clone() {
+                    let cmd = if step_dir {
+                        if delta < 0 { "previous" } else { "next" }
+                    } else {
+                        "stop"
+                    };
+                    if host
+                        .call("media.command", json!({ "id": np.id, "command": cmd }))
+                        .is_ok()
+                    {
+                        if cmd == "stop" {
+                            self.status.now_playing = None;
+                        }
+                        audio.play(Cue::Move, false);
+                    } else {
+                        audio.play(Cue::Deny, false);
+                    }
+                }
+            }
+            MenuAction::NowPlayingVolume => {
+                if let Some(np) = self.status.now_playing.clone() {
+                    let next = (np.volume as i32 + delta * 5).clamp(0, 100) as u8;
+                    if host
+                        .call("media.set_volume", json!({ "id": np.id, "percent": next }))
+                        .is_ok()
+                    {
+                        if let Some(cur) = &mut self.status.now_playing {
+                            cur.volume = next;
+                        }
+                        self.show_osd(pick(lang, "Media Vol", "媒体音量"), next, false);
+                        audio.play(Cue::Move, held_rep);
+                    } else {
+                        audio.play(Cue::Deny, false);
+                    }
                 }
             }
             MenuAction::SoundVoice => {
@@ -1559,6 +2999,7 @@ impl AppState {
                     self.config.bgm_volume,
                     self.config.bgm_track,
                 );
+                self.show_osd(pick(lang, "Music", "音乐"), next, false);
                 audio.play(Cue::Move, held_rep);
             }
             MenuAction::BgmTrack => {
@@ -1577,14 +3018,57 @@ impl AppState {
                     audio.play(Cue::Move, held_rep);
                 }
             }
-            MenuAction::NowPlayingToggle => {
-                if confirm && let Some(np) = self.status.now_playing.clone() {
-                    let cmd = if np.state == "playing" {
-                        "pause"
-                    } else {
-                        "play"
+            MenuAction::OpenStorePicks => {
+                if confirm {
+                    self.store.ensure_fetch(false, host.is_demo());
+                    self.modal = Modal::StorePicks { row: 0 };
+                    self.glyphs_dirty = true;
+                    audio.play(Cue::Accept, false);
+                }
+            }
+            MenuAction::OpenFiles => {
+                if confirm {
+                    self.load_external_volumes(host);
+                    self.modal = Modal::Files {
+                        vol_idx: 0,
+                        path: Vec::new(),
+                        row: 0,
+                        confirm_rm: false,
                     };
-                    let _ = host.call("media.command", json!({ "id": np.id, "command": cmd }));
+                    audio.play(Cue::Accept, false);
+                }
+            }
+            MenuAction::OpenSaves => {
+                if confirm {
+                    self.load_saves(host);
+                    self.modal = Modal::Saves {
+                        row: 0,
+                        confirm_clear: false,
+                    };
+                    audio.play(Cue::Accept, false);
+                }
+            }
+            MenuAction::OpenStorage => {
+                if confirm {
+                    self.load_storage(host);
+                    self.modal = Modal::Storage {
+                        row: 0,
+                        confirm_uninstall: false,
+                    };
+                    audio.play(Cue::Accept, false);
+                }
+            }
+            MenuAction::OpenDownloads => {
+                if confirm {
+                    self.refresh_downloads(host);
+                    self.modal = Modal::Downloads { row: 0 };
+                    audio.play(Cue::Accept, false);
+                }
+            }
+            MenuAction::OpenServicesList => {
+                if confirm {
+                    self.modal = Modal::Services { row: 0 };
+                    self.glyphs_dirty = true;
                     audio.play(Cue::Accept, false);
                 }
             }
@@ -1598,6 +3082,12 @@ impl AppState {
                 if confirm {
                     self.modal = Modal::None;
                     self.open_system_target("store", host, audio);
+                }
+            }
+            MenuAction::OpenStoreSearch => {
+                if confirm {
+                    self.modal = Modal::None;
+                    self.open_system_target("store/search", host, audio);
                 }
             }
             MenuAction::OpenUpdates => {
@@ -1618,7 +3108,7 @@ impl AppState {
                     self.open_system_target("profiles", host, audio);
                 }
             }
-            MenuAction::OpenServices => {
+            MenuAction::OpenServicesSystem => {
                 if confirm {
                     self.modal = Modal::None;
                     self.open_system_target("services", host, audio);
@@ -1654,6 +3144,12 @@ impl AppState {
                     audio.play(Cue::Accept, false);
                 }
             }
+            MenuAction::OpenPermissions => {
+                if confirm {
+                    self.modal = Modal::Permissions { row: 0 };
+                    audio.play(Cue::Accept, false);
+                }
+            }
             MenuAction::OpenLicenses => {
                 if confirm {
                     self.modal = Modal::Licenses { page: 0 };
@@ -1666,6 +3162,83 @@ impl AppState {
                 }
             }
         }
+    }
+}
+
+fn fetch_apps_and_services(host: &mut HostClient, lang: Lang) -> (Vec<AppItem>, Option<String>) {
+    match host.call("apps.list", json!({ "include_services": true })) {
+        Ok(resp) => {
+            let list = resp["apps"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(AppItem::from_json).collect())
+                .unwrap_or_default();
+            (list, None)
+        }
+        Err(HostError { code, .. }) if code == "permission_denied" => (
+            Vec::new(),
+            Some(
+                pick(
+                    lang,
+                    "Allow \"Read installed apps\" in this launcher's details, or press FN > Quit.",
+                    "请在系统应用详情里开启「读取已装应用」权限，或按 FN > 退出。",
+                )
+                .to_string(),
+            ),
+        ),
+        Err(e) => (
+            Vec::new(),
+            Some(if lang.is_zh() {
+                format!("暂时无法读取应用列表：{}", e.message)
+            } else {
+                format!("Could not read installed apps: {}", e.message)
+            }),
+        ),
+    }
+}
+
+pub fn permission_hint(lang: Lang, perm: &str, kids: bool) -> String {
+    if kids {
+        if lang.is_zh() {
+            format!("儿童模式下已禁用 {perm} 权限。")
+        } else {
+            format!("{perm} is disabled in Kids Mode.")
+        }
+    } else if lang.is_zh() {
+        format!("尚未授予 {perm} 权限。请前往「关于 > 主机代理权限状态」按 A 开启。")
+    } else {
+        format!("Permission {perm} is off. Open About > Host Permissions and press A to grant it.")
+    }
+}
+
+pub fn friendly_host_error(lang: Lang, err: &HostError) -> String {
+    match err.code.as_str() {
+        "user_cancelled" => pick(
+            lang,
+            "Cancelled on confirmation overlay",
+            "已在确认弹窗取消",
+        )
+        .into(),
+        "kids_mode_blocked" => {
+            pick(lang, "Blocked in Kids Mode", "儿童模式下不可执行此操作").into()
+        }
+        "permission_denied" => {
+            if lang.is_zh() {
+                format!("权限未开启：{}", err.message)
+            } else {
+                format!("Permission needed: {}", err.message)
+            }
+        }
+        "busy" => pick(lang, "App is currently running", "该应用正在运行中").into(),
+        "space_exhausted" => pick(lang, "Not enough storage space", "存储空间不足").into(),
+        "too_large" => pick(lang, "File exceeds supported limit", "文件超过大小上限").into(),
+        "not_found" => {
+            if lang.is_zh() {
+                format!("未找到目标：{}", err.message)
+            } else {
+                format!("Not found: {}", err.message)
+            }
+        }
+        _ => err.message.clone(),
     }
 }
 
@@ -1839,6 +3412,35 @@ mod tests {
         );
         assert_eq!(state.screen, Screen::Home);
 
+        // Quick Search via X from Home
+        state.handle_input(
+            &press(Button::X),
+            &empty,
+            0.016,
+            1024.0,
+            &mut host,
+            &mut audio,
+        );
+        assert_eq!(
+            state.modal,
+            Modal::Search {
+                filter_idx: 0,
+                row: 0
+            }
+        );
+        assert!(state.search_matches(0).len() >= 15);
+        // Filter ★ should contain the favorited app
+        assert!(state.search_matches(1).iter().any(|a| a.id == app_id));
+        state.handle_input(
+            &press(Button::B),
+            &empty,
+            0.016,
+            1024.0,
+            &mut host,
+            &mut audio,
+        );
+        assert_eq!(state.modal, Modal::None);
+
         state.handle_input(
             &press(Button::Select),
             &empty,
@@ -1853,38 +3455,88 @@ mod tests {
     }
 
     #[test]
-    fn kids_mode_restricts_system_menu_targets() {
-        let mut demo = DemoHost::default();
-        demo.hello["kids_mode"] = serde_json::json!(true);
-        let mut host = HostClient::Demo(demo);
+    fn tools_external_files_saves_storage_and_shelf_manager() {
+        let mut host = HostClient::Demo(DemoHost::default());
         let cfg_path =
-            std::env::temp_dir().join(format!("shelf-kids-test-{}.json", std::process::id()));
+            std::env::temp_dir().join(format!("shelf-tools-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&cfg_path);
-        let state = AppState::new(&mut host, cfg_path.clone(), true, None).unwrap();
-        let audio = AudioEngine::new(PathBuf::from("assets"), false, OtherAudio::default());
+        let mut state = AppState::new(&mut host, cfg_path.clone(), true, None).unwrap();
+        let mut audio = AudioEngine::new(PathBuf::from("assets"), false, OtherAudio::default());
+        let empty = [false; 16];
 
-        let sys_rows = state.menu_rows(MenuTab::System, &host, &audio);
-        assert!(!sys_rows.iter().any(|r| matches!(
-            r.action,
-            MenuAction::OpenStore | MenuAction::OpenSettings | MenuAction::OpenServices
-        )));
-        assert!(
-            sys_rows
-                .iter()
-                .any(|r| r.action == MenuAction::OpenProfiles)
+        // External files: load volumes, create folder, install .gzl
+        state.load_external_volumes(&mut host);
+        assert_eq!(state.ext_volumes.len(), 2);
+        assert!(!state.ext_entries.is_empty());
+        state.modal = Modal::Files {
+            vol_idx: 0,
+            path: Vec::new(),
+            row: 0,
+            confirm_rm: false,
+        };
+        let before_entries = state.ext_entries.len();
+        state.handle_input(
+            &press(Button::Y),
+            &empty,
+            0.016,
+            1024.0,
+            &mut host,
+            &mut audio,
         );
-        assert!(sys_rows.iter().any(|r| r.action == MenuAction::OpenPower));
-        assert!(
-            sys_rows
-                .iter()
-                .any(|r| r.action == MenuAction::OpenSystemHome)
+        assert_eq!(state.ext_entries.len(), before_entries + 1);
+
+        // Save Vault: load & export
+        state.load_saves(&mut host);
+        assert!(!state.saves_list.is_empty());
+        state.modal = Modal::Saves {
+            row: 0,
+            confirm_clear: false,
+        };
+        state.handle_input(
+            &press(Button::A),
+            &empty,
+            0.016,
+            1024.0,
+            &mut host,
+            &mut audio,
         );
+        assert!(state.toast.is_some());
+
+        // Storage & uninstall
+        state.load_storage(&mut host);
+        let storage = state.storage_info.as_ref().unwrap();
+        assert!(storage.data_total.unwrap() > 0);
+        assert!(!storage.apps.is_empty());
+        let services = state.installed_services();
+        assert_eq!(services.len(), 2);
+
+        // Shelf Manager: hide one shelf & reset
+        let before_shelves = state.shelves.len();
+        state.modal = Modal::ShelfManager { row: 0 };
+        state.handle_input(
+            &press(Button::A),
+            &empty,
+            0.016,
+            1024.0,
+            &mut host,
+            &mut audio,
+        );
+        assert_eq!(state.shelves.len(), before_shelves - 1);
+        state.handle_input(
+            &press(Button::Y),
+            &empty,
+            0.016,
+            1024.0,
+            &mut host,
+            &mut audio,
+        );
+        assert_eq!(state.shelves.len(), before_shelves);
 
         let _ = std::fs::remove_file(&cfg_path);
     }
 
     #[test]
-    fn setup_guide_allows_demo_exploration_and_clean_exit() {
+    fn setup_guide_opens_when_connect_error_present() {
         let mut host = HostClient::Demo(DemoHost::default());
         let cfg_path =
             std::env::temp_dir().join(format!("shelf-setup-test-{}.json", std::process::id()));
@@ -1894,9 +3546,12 @@ mod tests {
         let empty = [false; 16];
 
         assert!(state.setup_mode);
-        assert!(matches!(state.modal, Modal::SetupGuide { .. }));
-
-        // Pressing A enters interactive Demo Mode cleanly.
+        assert_eq!(
+            state.modal,
+            Modal::SetupGuide {
+                connect_error: None
+            }
+        );
         state.handle_input(
             &press(Button::A),
             &empty,
@@ -1907,8 +3562,6 @@ mod tests {
         );
         assert_eq!(state.modal, Modal::None);
         assert!(!state.should_exit);
-
-        // Pressing B on Home reopens Setup Guide, and B again exits cleanly (exit code 0).
         state.handle_input(
             &press(Button::B),
             &empty,
@@ -1917,7 +3570,12 @@ mod tests {
             &mut host,
             &mut audio,
         );
-        assert!(matches!(state.modal, Modal::SetupGuide { .. }));
+        assert_eq!(
+            state.modal,
+            Modal::SetupGuide {
+                connect_error: None
+            }
+        );
         state.handle_input(
             &press(Button::B),
             &empty,

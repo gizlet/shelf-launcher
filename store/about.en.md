@@ -12,17 +12,24 @@ A calm, tactile pixel-art home screen for **Gizlet OS (v0.19.0+)** built with th
   - **Covers**: Horizontal cover carousel with deterministic fallback artwork, favorite hearts, update dots, and subtle focus sheen.
   - **Grid**: Multi-column cover wall with smooth scrolling and instant focus gliding.
   - **List**: Classic two-column split with accent pill highlight on the left and a large cover & metadata card on the right.
-- **Smart Gizlet Library Shelves**
+- **Smart Gizlet Library Shelves & Quick Search**
   - Automatically organizes installed Gizlet apps into **Favorites**, **Recents**, **Native Games**, **Apps**, and per-platform console shelves (**Ports**, **NES**, **SNES**, **Game Boy**, **GBA**, **PC Engine**, **WonderSwan**, **PSP**, **Dreamcast**, **NAOMI**, **Atomiswave**).
+  - Press **`X`** on Home for **A–Z Quick Search & Filter** (`All`, `Fav`, `A–Z`, `#`) across your entire library, or customize shelf visibility & display order in **Menu → Library → Manage Shelves**.
   - Returns focus right back to the app you just closed (`return_context`), supports resuming background apps, respects **Kids Mode**, and previews cleanly in read-only **Try it** mode.
-- **Deep Appearance & Sound Customization (`SELECT` → Menu)**
+- **Complete 6-Tab Tools Hub & All 8 Gizlet OS Host Permissions (`SELECT` → Tools)**
+  - **Store Picks & Discover**: Browse live public Gizlet Store recommendations (zero permissions required) and jump straight to `store/detail`.
+  - **External Files & `.gzl` Installer (`fs.external` / `packages.manage`)**: Switch between TF1/TF2/USB volumes (`L1/R1`), browse folders, create folders, delete with two-step confirmation, and install local `.gzl` packages directly.
+  - **Save Vault (`saves.manage`)**: View per-app save sizes, back up saves to `/home/backups/*.zip`, restore backups, or clear saves with hardware confirmation.
+  - **Storage & Packages (`packages.manage`)**: Inspect Data/TF1 free space and runtime sizes, sort apps by size, and uninstall packages with live library refresh.
+  - **Downloads Queue & Background Services**: Monitor active Store downloads with progress bars & cancel support, and view installed background services (`Running` / `Stopped`) with direct `service_detail` access.
+  - **Host Permissions Inspector (`Menu → About`)**: Check live grant status for all 8 permissions and jump directly to Gizlet OS App Details to toggle them.
+- **Deep Appearance, Sound & Media Customization (`SELECT` → Display / Sound)**
   - **Light**, **Dark**, or **Auto** (scheduled day/night hours) with live side-by-side miniature previews.
-  - **10 Accent Colors** (Lime, Green, Teal, Blue, Purple, Pink, Red, Orange, Yellow, Silver), **3 Background Tones** per mode, **Rounded / Square** corners, and **4 Focus Highlights** (Bar, Border, Lift, None).
-  - **3 Synthesized Sound Packs** (Wood, Glass, Bubble, or Off) and **6 CC0 8-bit BGM tracks** that automatically pause when background music from another app is playing.
-  - Quick device controls for volume, mute, brightness, Now Playing media playback, and one-press jumps to the Gizlet Store, Updates, Settings, Profiles, Services, and Power.
-- **Native Screen Adaptation & Smooth 60 FPS Rendering**
-  - Adapts automatically to R36S (640×480), R36S Plus (720×720), R36MAX2 (1024×768), and widescreen displays via `InitWindow(0, 0)` on Gizlet OS.
-  - Uses a single-texture `ShapeAtlas` (`RL_QUADS`), zero per-card scissor flushes, opaque modal occlusion culling, and Gizlet OS shared CJK fonts (`GIZLET_FONT_DIR`) to stay well within Mali-G31's 60 FPS vertex budget.
+  - **10 Accent Colors**, **3 Background Tones** per mode, **Rounded / Square** corners, and **4 Focus Highlights** (`Bar`, `Border`, `Lift`, `None`).
+  - **3 Synthesized Sound Packs** (`Wood`, `Glass`, `Bubble`, or `Off`), **6 CC0 8-bit BGM tracks** that automatically yield when another app plays audio, full **Now Playing** media controls (`Play/Pause`, `Prev/Next/Stop`, `Media Volume`), and a floating **Volume / Brightness HUD OSD**.
+- **Handheld-Tuned Typography & Smooth 60 FPS Rendering**
+  - Calibrated semantic `TypeRole` typography scale tuned for crisp, effortless legibility on 3.5" **640×480** (R36S), **720×720** (R36S Plus), **1024×768** (R36MAX2), and **1280×720** displays in both English and Simplified Chinese.
+  - Uses a single-texture `ShapeAtlas` (`RL_QUADS`), baked point-filtered QR textures (4 vertices), zero per-card scissor flushes, opaque modal occlusion culling, and Gizlet OS shared CJK fonts (`GIZLET_FONT_DIR`) to stay well within Mali-G31's 60 FPS vertex budget.
 
 ## How to Use as Your Home Screen
 
