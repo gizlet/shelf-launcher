@@ -44,6 +44,11 @@ Its design system, animated 256×256 console art, synthesized UI sounds, and CC0
 - **Built-in Upstream Welcome + Scannable QR & Licenses Viewer:**
   - Introduces Shelf Launcher and credits **ZyperOS** (`https://zyperos.com`, `https://github.com/tarikbc/ZyperOS`) with a baked point-filtered QR code (4 vertices) on first launch and anytime under **Menu → About**.
 - **Handheld-Tuned Typography & Bilingual Fonts:** Full **English** and **Simplified Chinese (`zh-CN`)** support pairing Lexend marks with Gizlet OS's `GIZLET_FONT_DIR` (`GizletSans`) and bundled Noto Sans SC (SIL OFL 1.1), featuring resolution-matched dual-tier 1:1 atlas baking, unified CJK mixed-line rendering with kinsoku punctuation wrapping, minimalist scrollbars on long lists, and a live **Font Size** (`Standard` / `Large` / `Extra Large`) setting in `Menu → Display`.
+- **Silky Motion & Tactile Controls (v0.3.0):**
+  - Spotlight dock and Gallery glide along a shortest-path cyclic damper (wrap-around never spins backwards), hero art and title ease in with direction, modals rise and fade in, Home ⇄ Shelf crossfades, menu tab underlines and every list highlight pill glide between rows — all with zero extra draw calls.
+  - On/off settings render as pill toggle switches, and volume/brightness rows as inline meters; the status bar shows a crisp vector speaker (with mute slash) next to Wi-Fi and battery.
+- **Bilingual A–Z Quick Search:** Chinese titles match by Pinyin initial (built-in GB2312 Level-1 table, 3,800+ Hanzi) as well as by their English name, so `C` finds both `吃吃吃` and `Celeste`; letters with apps are marked, and `L1`/`R1` jump straight to the next populated letter.
+- **Adaptive Idle Power Saving:** Full 60 FPS while you move or anything animates, 20 FPS on a calm Home screen (sprite animation stays smooth), and 12 FPS on static menus — any button wakes it back to 60 FPS instantly, easing battery drain and heat on RK3326 handhelds.
 - **Screen Adaptation & RK3326 60 FPS Tuning:**
   - Opens at the handheld's native KMS/DRM resolution (`InitWindow(0, 0)`) and adapts smoothly across 640×480 (R36S), 720×720 (R36S Plus), 1024×768 (R36MAX2), and widescreen desktop windows.
   - Uses a single-texture 256×128 RGBA8 `ShapeAtlas` (`RL_QUADS`), zero per-card scissor flushes, opaque modal occlusion culling, and zero-allocation text draw/measure paths to keep every screen well under Mali-G31's 3,500-vertex 60 FPS redline (`SHELF_PROFILE=1` prints live telemetry).
@@ -64,7 +69,8 @@ Shelf Launcher is a custom home screen that communicates with Gizlet OS's root h
 | Y | Toggle favorite on a shelf, open Tools from Home, or secondary action in Tools |
 | START | Cycle Home layout (`Spotlight` / `Gallery` / `Grid`) or Shelf view (`Covers` / `Grid` / `List`) |
 | SELECT | Open 6-tab Menu (`Library`, `Display`, `Sound`, `Tools`, `System`, `About`) |
-| L1 / R1 | Switch menu tabs, search letters, external drives, or jump across a shelf |
+| L1 / R1 | Switch menu tabs, jump to the next populated search letter, switch external drives, or jump across a shelf |
+| L2 / R2 | Skip 3 shelves on Home (one grid row in Grid), or switch to the previous/next shelf while inside a shelf |
 
 > **Recovery:** Press **FN → Quit** at any time, or hold **SELECT** for 1 second during boot/return, to stay on Gizlet OS's built-in System Home.
 
@@ -116,7 +122,8 @@ GIZLET_RAYLIB_LIB=/path/to/runtime-lib ./scripts/dev.sh package
 | `src/shelves.rs` | Dynamic platform/virtual shelf builder, custom shelf ordering/visibility, `return_context` focus restore |
 | `src/config.rs` | Atomic `state.json` persistence in `GIZLET_SAVE_DIR` |
 | `src/audio.rs` | `/run/gizlet/app.sock` `other-audio` listener, Wood/Glass/Bubble SFX, CC0 BGM |
-| `src/shapes.rs` | Single-texture 256×128 `ShapeAtlas` (`RL_QUADS`) & per-frame 2D vertex/scissor telemetry |
+| `src/shapes.rs` | Single-texture 256×192 `ShapeAtlas` (`RL_QUADS`, incl. SDF speaker icons) & per-frame 2D vertex/scissor telemetry |
+| `src/pinyin.rs` | Zero-allocation GB2312 Pinyin-initial table for bilingual A–Z search |
 | `src/sprites.rs` | ZyperOS 256×256 base+patch animated sprite-sheet compositor |
 | `src/fonts.rs` | Dual Lexend + Noto Sans SC dynamic glyph atlas & marquee text renderer |
 | `src/state.rs` | Input repeat controller, state machine, menu & host action dispatch |

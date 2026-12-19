@@ -1,4 +1,4 @@
-//! Single-texture 256×128 RGBA8 `ShapeAtlas` for pure `RL_QUADS` 2D rendering on
+//! Single-texture 256×192 RGBA8 `ShapeAtlas` for pure `RL_QUADS` 2D rendering on
 //! RK3326 / Mali-G31 Panfrost (following `kb/gizlet/raylib-perf.html` §04.1).
 //!
 //! Replaces high-vertex raylib primitives (`DrawRectangleRounded`, `DrawCircleV`,
@@ -16,7 +16,7 @@ use crate::design::{Corners, Rgba};
 use raylib_sys as rl;
 
 const ATLAS_W: i32 = 256;
-const ATLAS_H: i32 = 128;
+const ATLAS_H: i32 = 192;
 const TILE: i32 = 64;
 
 /// Per-frame draw budget telemetry for `SHELF_PROFILE=1` and regression tests.
@@ -549,6 +549,24 @@ impl ShapeAtlas {
             color,
         );
     }
+
+    /// Crisp anti-aliased Speaker icon (with sound waves or mute X; 1 quad = 4 vertices).
+    pub fn speaker(&mut self, cx: f32, cy: f32, size: f32, muted: bool, color: Rgba) {
+        let half = size * 0.56;
+        let u0 = if muted { 64.0 + 2.0 } else { 2.0 };
+        let u1 = if muted { 128.0 - 2.0 } else { 62.0 };
+        self.quad(
+            cx - half,
+            cy - half,
+            cx + half,
+            cy + half,
+            Self::u(u0),
+            Self::v(128.0 + 2.0),
+            Self::u(u1),
+            Self::v(192.0 - 2.0),
+            color,
+        );
+    }
 }
 
 impl Default for ShapeAtlas {
@@ -563,7 +581,7 @@ impl Drop for ShapeAtlas {
     }
 }
 
-/// CPU-generates the 256×128 RGBA8 ShapeAtlas (pure white RGB, alpha encodes AA coverage).
+/// CPU-generates the 256×192 RGBA8 ShapeAtlas (pure white RGB, alpha encodes AA coverage).
 fn build_atlas_rgba() -> Vec<u8> {
     let mut data = vec![0u8; (ATLAS_W * ATLAS_H * 4) as usize];
 
@@ -576,7 +594,7 @@ fn build_atlas_rgba() -> Vec<u8> {
         data[idx + 3] = a;
     };
 
-    for ty in 0..2 {
+    for ty in 0..3 {
         for tx in 0..4 {
             let ox = tx * TILE;
             let oy = ty * TILE;
@@ -646,6 +664,22 @@ fn build_atlas_rgba() -> Vec<u8> {
                             let inv = 1.0 - t * t;
                             inv * inv
                         }
+                        // (0, 2): Crisp SDF Speaker On (cabinet + cone + 2 acoustic wave arcs)
+                        (0, 2) => {
+                            let body = speaker_body_sdf(lx, ly);
+                            let w1 = arc_sdf(lx + 1.0, ly, 12.5, 0.72, 2.3);
+                            let w2 = arc_sdf(lx + 1.0, ly, 20.5, 0.76, 2.3);
+                            let d = body.min(w1).min(w2);
+                            (1.0 - d).clamp(0.0, 1.0)
+                        }
+                        // (1, 2): Crisp SDF Speaker Muted (cabinet + cone + X slash)
+                        (1, 2) => {
+                            let body = speaker_body_sdf(lx, ly);
+                            let x1 = segment_sdf(lx, ly, (8.5, -8.5), (21.5, 8.5), 2.5);
+                            let x2 = segment_sdf(lx, ly, (8.5, 8.5), (21.5, -8.5), 2.5);
+                            let d = body.min(x1).min(x2);
+                            (1.0 - d).clamp(0.0, 1.0)
+                        }
                         _ => 0.0,
                     };
                     set(ox + px, oy + py, alpha);
@@ -681,6 +715,36 @@ fn box_sdf(px: f32, py: f32, bx: f32, by: f32) -> f32 {
     let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
     let inside = dx.max(dy).min(0.0);
     outside + inside
+}
+
+fn speaker_body_sdf(lx: f32, ly: f32) -> f32 {
+    let cab = box_sdf(lx + 16.0, ly, 5.5, 7.8) - 1.5;
+    let t1 = triangle_sdf(lx, ly, (-12.5, -8.0), (-12.5, 8.0), (1.0, -17.5));
+    let t2 = triangle_sdf(lx, ly, (-12.5, 8.0), (1.0, 17.5), (1.0, -17.5));
+    cab.min(t1.min(t2) - 0.8)
+}
+
+fn arc_sdf(px: f32, py: f32, r: f32, half_a: f32, half_thick: f32) -> f32 {
+    let a = py.abs().atan2(px);
+    let d = if a <= half_a {
+        ((px * px + py * py).sqrt() - r).abs()
+    } else {
+        let ex = r * half_a.cos();
+        let ey = r * half_a.sin();
+        ((px - ex).powi(2) + (py.abs() - ey).powi(2)).sqrt()
+    };
+    d - half_thick
+}
+
+fn segment_sdf(px: f32, py: f32, a: (f32, f32), b: (f32, f32), half_thick: f32) -> f32 {
+    let ex = b.0 - a.0;
+    let ey = b.1 - a.1;
+    let wx = px - a.0;
+    let wy = py - a.1;
+    let t = ((wx * ex + wy * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
+    let dx = wx - ex * t;
+    let dy = wy - ey * t;
+    (dx * dx + dy * dy).sqrt() - half_thick
 }
 
 fn triangle_sdf(px: f32, py: f32, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)) -> f32 {
@@ -720,7 +784,7 @@ mod tests {
         // Tile (0,0) center is 100% opaque white (reused for solid rects)
         assert_eq!(alpha_at(32, 32), 255);
         // Every tile gutter (x=0,1,62,63) is transparent so bilinear never bleeds
-        for ty in 0..2 {
+        for ty in 0..3 {
             for tx in 0..4 {
                 let ox = tx * TILE;
                 let oy = ty * TILE;
@@ -733,10 +797,12 @@ mod tests {
         // Ring tile (2,0) is hollow at its center and solid on its ring band
         assert_eq!(alpha_at(128 + 32, 32), 0);
         assert!(alpha_at(128 + 32 + 26, 32) > 200);
-        // Heart, play triangle, up arrow, and oval shadow all have solid centers
+        // Heart, play triangle, up arrow, oval shadow, and speaker icons all have solid bodies
         assert!(alpha_at(32, 64 + 32) > 200);
         assert!(alpha_at(64 + 32, 64 + 32) > 200);
         assert!(alpha_at(128 + 32, 64 + 32) > 200);
         assert!(alpha_at(192 + 32, 64 + 32) > 200);
+        assert!(alpha_at(24, 128 + 32) > 200);
+        assert!(alpha_at(64 + 24, 128 + 32) > 200);
     }
 }

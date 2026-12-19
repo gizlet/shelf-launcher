@@ -1,4 +1,4 @@
-//! Complete ZyperOS-inspired UI renderer for Shelf Launcher (`v0.2.1`):
+//! Complete ZyperOS-inspired UI renderer for Shelf Launcher (`v0.3.0`):
 //! - Calibrated handheld `TypeRole` typography scale (crisp & effortless on 3.5" 640×480 R36S,
 //!   720×720 R36S Plus, 1024×768 R36MAX2, and 1280×720 wide panels)
 //! - Single-texture `ShapeAtlas` (`RL_QUADS`) + baked point-filtered QR textures (4v/QR)
@@ -14,7 +14,7 @@
 use crate::audio::AudioEngine;
 use crate::design::{
     Canvas, Corners, HighlightStyle, HomeGridRule, HomeLayout, Palette, Rgba, ShelfView, TypeRole,
-    damp, ease_out_cubic, shelf_grid_cols,
+    cyclic_delta, damp, ease_out_cubic, shelf_grid_cols,
 };
 use crate::fonts::{FontBank, Weight};
 use crate::host::{ALL_PERMISSIONS, AppItem, HostClient, format_bytes};
@@ -24,8 +24,8 @@ use crate::shapes::{FrameStats, ShapeAtlas};
 use crate::shelves::{Shelf, platform_label};
 use crate::sprites::SpriteBank;
 use crate::state::{
-    AppState, MenuTab, Modal, OsdHud, SEARCH_FILTERS, Screen, ThemeRowKind, format_clock,
-    theme_row_label_value, unix_now,
+    AppState, MenuTab, MenuWidget, Modal, OsdHud, SEARCH_FILTERS, Screen, ThemeRowKind,
+    format_clock, theme_row_label_value, unix_now,
 };
 use crate::store::StoreLoadState;
 use raylib_sys as rl;
@@ -95,6 +95,18 @@ pub fn render_frame(ctx: &mut RenderContext<'_>) -> FrameStats {
             Screen::Shelf => draw_shelf(&c, &pal, ctx),
         }
 
+        // Home ⇄ Shelf / shelf-switch crossfade: one ground-colored quad (4 vertices) fading out
+        // over ~150ms across the content band only, so top bar and footer stay rock-steady.
+        if ctx.state.screen_t < 1.0 {
+            let a = ((1.0 - ease_out_cubic(ctx.state.screen_t)) * 255.0).round() as u8;
+            if a > 0 {
+                ctx.shapes.rect(
+                    c.rect(0.0, 60.0, c.w, c.h - 128.0),
+                    pal.ground.with_alpha(a),
+                );
+            }
+        }
+
         draw_footer(&c, &pal, ctx.state, ctx.host, ctx.fonts, ctx.shapes, lang);
     }
 
@@ -119,10 +131,12 @@ pub fn render_frame(ctx: &mut RenderContext<'_>) -> FrameStats {
             ctx.sprites,
         ),
         Modal::Search { filter_idx, row } => {
-            draw_search_modal(&c, &pal, filter_idx, row, ctx.state, ctx.fonts, ctx.shapes);
+            draw_search_modal(
+                &c, &pal, filter_idx, row, ctx.state, ctx.dt, ctx.fonts, ctx.shapes,
+            );
         }
         Modal::ShelfManager { row } => {
-            draw_shelf_manager_modal(&c, &pal, row, ctx.state, ctx.fonts, ctx.shapes);
+            draw_shelf_manager_modal(&c, &pal, row, ctx.state, ctx.dt, ctx.fonts, ctx.shapes);
         }
         Modal::AppDetails {
             app_id,
@@ -133,14 +147,14 @@ pub fn render_frame(ctx: &mut RenderContext<'_>) -> FrameStats {
         }
         Modal::Menu { tab, row } => {
             draw_menu_modal(
-                &c, &pal, tab, row, ctx.state, ctx.host, ctx.audio, ctx.fonts, ctx.shapes,
+                &c, &pal, tab, row, ctx.state, ctx.dt, ctx.host, ctx.audio, ctx.fonts, ctx.shapes,
             );
         }
         Modal::ThemeEditor { row } => {
-            draw_theme_editor_modal(&c, &pal, row, ctx.state, ctx.fonts, ctx.shapes);
+            draw_theme_editor_modal(&c, &pal, row, ctx.state, ctx.dt, ctx.fonts, ctx.shapes);
         }
         Modal::StorePicks { row } => {
-            draw_store_picks_modal(&c, &pal, row, ctx.state, ctx.fonts, ctx.shapes);
+            draw_store_picks_modal(&c, &pal, row, ctx.state, ctx.dt, ctx.fonts, ctx.shapes);
         }
         Modal::Files {
             vol_idx,
@@ -149,7 +163,7 @@ pub fn render_frame(ctx: &mut RenderContext<'_>) -> FrameStats {
             confirm_rm,
         } => {
             draw_files_modal(
-                &c, &pal, vol_idx, &path, row, confirm_rm, ctx.state, ctx.host, ctx.fonts,
+                &c, &pal, vol_idx, &path, row, confirm_rm, ctx.state, ctx.dt, ctx.host, ctx.fonts,
                 ctx.shapes,
             );
         }
@@ -160,6 +174,7 @@ pub fn render_frame(ctx: &mut RenderContext<'_>) -> FrameStats {
                 row,
                 confirm_clear,
                 ctx.state,
+                ctx.dt,
                 ctx.fonts,
                 ctx.shapes,
             );
@@ -174,6 +189,7 @@ pub fn render_frame(ctx: &mut RenderContext<'_>) -> FrameStats {
                 row,
                 confirm_uninstall,
                 ctx.state,
+                ctx.dt,
                 ctx.fonts,
                 ctx.shapes,
             );
@@ -182,10 +198,12 @@ pub fn render_frame(ctx: &mut RenderContext<'_>) -> FrameStats {
             draw_downloads_modal(&c, &pal, row, ctx.state, ctx.fonts, ctx.shapes);
         }
         Modal::Services { row } => {
-            draw_services_modal(&c, &pal, row, ctx.state, ctx.fonts, ctx.shapes);
+            draw_services_modal(&c, &pal, row, ctx.state, ctx.dt, ctx.fonts, ctx.shapes);
         }
         Modal::Permissions { row } => {
-            draw_permissions_modal(&c, &pal, row, ctx.state, ctx.host, ctx.fonts, ctx.shapes);
+            draw_permissions_modal(
+                &c, &pal, row, ctx.state, ctx.dt, ctx.host, ctx.fonts, ctx.shapes,
+            );
         }
         Modal::Licenses { page } => {
             draw_licenses_modal(&c, &pal, page, ctx.state, ctx.fonts, ctx.shapes);
@@ -329,6 +347,7 @@ fn draw_modal_shell(
     c: &Canvas,
     pal: &Palette,
     corners: Corners,
+    modal_t: f32,
     shapes: &mut ShapeAtlas,
     mw: f32,
     mh: f32,
@@ -338,13 +357,18 @@ fn draw_modal_shell(
     let avail_h = (c.h - top_safe - bottom_safe).max(320.0);
     let mh = mh.min(avail_h);
     let mx = (c.w - mw) * 0.5;
-    let my = top_safe + (avail_h - mh) * 0.5;
+    let ease = ease_out_cubic(modal_t);
+    let rise = (1.0 - ease) * 18.0;
+    let my = top_safe + (avail_h - mh) * 0.5 + rise;
     let panel = c.rect(mx, my, mw, mh);
     let modal_r = match corners {
         Corners::Square => 0.0,
         Corners::Rounded => c.s(22.0),
     };
-    shapes.scrim_around(c.screen_w, c.screen_h, panel, modal_r, pal.scrim_menu);
+    let scrim_col = pal
+        .scrim_menu
+        .with_alpha(((pal.scrim_menu.a as f32) * ease).round() as u8);
+    shapes.scrim_around(c.screen_w, c.screen_h, panel, modal_r, scrim_col);
     shapes.soft_shadow(panel, corners, c.s(22.0), c.s(14.0), pal.dark);
     shapes.panel(
         panel,
@@ -354,6 +378,137 @@ fn draw_modal_shell(
         Some((pal.edge, c.px(2.5))),
     );
     ModalFrame { mx, my, mw, mh }
+}
+
+/// Smoothly glides the active list row highlight pill across adjacent visible slots (0 extra vertices).
+fn glide_row_slot(state: &mut AppState, target_slot: usize, dt: f32) -> f32 {
+    glide_slot(
+        &mut state.anim_row_slot,
+        &mut state.anim_row_snap,
+        target_slot,
+        dt,
+    )
+}
+
+/// Field-level variant of `glide_row_slot` so callers can glide while list data stays borrowed.
+fn glide_slot(slot: &mut f32, snap: &mut bool, target_slot: usize, dt: f32) -> f32 {
+    let tgt = target_slot as f32;
+    if *snap || (*slot - tgt).abs() > 4.5 {
+        *slot = tgt;
+        *snap = false;
+    } else {
+        *slot = damp(*slot, tgt, 26.0, dt);
+        if (*slot - tgt).abs() < 0.008 {
+            *slot = tgt;
+        }
+    }
+    *slot
+}
+
+/// Tactile ZyperOS-style pill toggle switch (2 ShapeAtlas pills = 16 vertices).
+#[allow(clippy::too_many_arguments)]
+fn draw_toggle_pill(
+    c: &Canvas,
+    pal: &Palette,
+    shapes: &mut ShapeAtlas,
+    right_ux: f32,
+    center_py: f32,
+    on: bool,
+    selected: bool,
+    enabled: bool,
+) {
+    let tw = 56.0;
+    let th = 28.0;
+    let tx = right_ux - tw;
+    let ty_px = center_py - c.s(th * 0.5);
+    let track_rect = rl::Rectangle {
+        x: c.x(tx),
+        y: ty_px.round(),
+        width: c.s(tw).round(),
+        height: c.s(th).round().max(12.0),
+    };
+    let (track_col, knob_col) = if selected {
+        if on {
+            (pal.on_accent, pal.accent)
+        } else {
+            (pal.on_accent.with_alpha(72), pal.on_accent)
+        }
+    } else if !enabled {
+        (pal.track.with_alpha(120), pal.text_dim.with_alpha(140))
+    } else if on {
+        (pal.accent_ink, pal.surface)
+    } else {
+        (pal.track, pal.surface)
+    };
+    shapes.pill(track_rect, track_col, None);
+    let pad = c.s(3.0).max(2.0);
+    let knob_r = (track_rect.height * 0.5 - pad).max(4.0);
+    let knob_cx = if on {
+        track_rect.x + track_rect.width - pad - knob_r
+    } else {
+        track_rect.x + pad + knob_r
+    };
+    shapes.circle(
+        knob_cx,
+        track_rect.y + track_rect.height * 0.5,
+        knob_r,
+        knob_col,
+    );
+}
+
+/// Compact inline percentage bar paired with value text for volume/brightness sliders.
+#[allow(clippy::too_many_arguments)]
+fn draw_inline_meter(
+    c: &Canvas,
+    pal: &Palette,
+    shapes: &mut ShapeAtlas,
+    bar_right_ux: f32,
+    center_py: f32,
+    percent: u8,
+    selected: bool,
+    enabled: bool,
+) {
+    let bw = 104.0;
+    let bh = 10.0;
+    let bx = bar_right_ux - bw;
+    let by_px = (center_py - c.s(bh * 0.5)).round();
+    let bh_px = c.s(bh).round().max(5.0);
+    let track_col = if selected {
+        pal.on_accent.with_alpha(64)
+    } else {
+        pal.track
+    };
+    let fill_col = if selected {
+        pal.on_accent
+    } else if !enabled {
+        pal.text_dim
+    } else {
+        pal.accent_ink
+    };
+    shapes.pill(
+        rl::Rectangle {
+            x: c.x(bx),
+            y: by_px,
+            width: c.s(bw).round(),
+            height: bh_px,
+        },
+        track_col,
+        None,
+    );
+    let frac = (percent.min(100) as f32) / 100.0;
+    if frac > 0.0 {
+        let fw = (c.s(bw) * frac).max(bh_px).round();
+        shapes.pill(
+            rl::Rectangle {
+                x: c.x(bx),
+                y: by_px,
+                width: fw,
+                height: bh_px,
+            },
+            fill_col,
+            None,
+        );
+    }
 }
 
 /// Draws a minimalist right-edge scroll track + proportional thumb when `total > visible`
@@ -647,24 +802,29 @@ fn draw_top_bar(
         rx -= 14.0;
     }
 
-    // Volume indicator
-    let vol_txt = if state.status.muted {
-        pick(lang, "MUTE", "静音").to_string()
+    // Crisp SDF Speaker icon + numeric volume (1 quad = 4 vertices, matching Wi-Fi & Battery craft)
+    let spk_cy = c.y(bat_y + bat_h * 0.5);
+    if state.status.muted {
+        shapes.speaker(c.x(rx - 14.0), spk_cy, c.s(28.0), true, pal.warning);
     } else {
-        format!("VOL {}", state.status.volume)
-    };
-    fonts.draw_right(
-        &vol_txt,
-        c.x(rx),
-        c.y(top_y + 4.0),
-        stat_px,
-        Weight::Regular,
-        if state.status.muted {
-            pal.warning
-        } else {
-            pal.text_dim
-        },
-    );
+        let vol_num = format!("{}", state.status.volume);
+        fonts.draw_right(
+            &vol_num,
+            c.x(rx),
+            c.y(top_y + 4.0),
+            stat_px,
+            Weight::Regular,
+            pal.text_dim,
+        );
+        let num_w = fonts.measure(&vol_num, stat_px, Weight::Regular) / c.scale;
+        shapes.speaker(
+            c.x(rx - num_w - 22.0),
+            spk_cy,
+            c.s(27.0),
+            false,
+            pal.text_soft,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -957,7 +1117,9 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
 
     let content_w = c.w.min(1180.0);
     let content_x0 = (c.w - content_w) * 0.5;
-    let left_x = content_x0 + 76.0;
+    let slide_u =
+        (1.0 - ease_out_cubic(ctx.state.shelf_enter_t)) * 16.0 * ctx.state.shelf_slide_dir;
+    let left_x = content_x0 + 76.0 + slide_u * 0.65;
 
     let title = shelf.short_name(zh);
     let title_role = if title.chars().count() > 8 {
@@ -1000,9 +1162,22 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         meta_y += sub_u + 14.0;
     }
 
-    let count_str = item_count(lang, shelf.apps.len(), shelf.key == "apps");
+    let base_count = item_count(lang, shelf.apps.len(), shelf.key == "apps");
+    let count_line = if (shelf.key == "recents" || shelf.key == "favorites")
+        && let Some(lead) = shelf.apps.first()
+    {
+        format!("{base_count}  ·  {}", lead.display_name(zh))
+    } else {
+        base_count
+    };
+    let count_fit = ctx.fonts.fit_ellipsis(
+        &count_line,
+        c.s(content_w * 0.46),
+        c.font(TypeRole::SectionHead),
+        Weight::Regular,
+    );
     ctx.fonts.draw(
-        &count_str,
+        &count_fit,
         c.x(left_x),
         c.y(meta_y),
         c.font(TypeRole::SectionHead),
@@ -1051,7 +1226,7 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
 
     // Right hero animated 256×256 console illustration
     let hero_size = 312.0;
-    let hero_x = content_x0 + content_w - 76.0 - hero_size;
+    let hero_x = content_x0 + content_w - 76.0 - hero_size + slide_u;
     let hero_y = hero_cy - hero_size * 0.5;
     ctx.shapes.oval_shadow(
         c.x(hero_x + hero_size * 0.5),
@@ -1066,40 +1241,54 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         Rgba::rgb(255, 255, 255),
     );
 
-    // Bottom 5-icon unframed dock (`DESIGN.md` §11.1)
+    // Bottom 5-icon unframed dock (`DESIGN.md` §11.1) with smooth cyclic glide (`anim_shelf_pos`)
     let slot_w = 156.0;
-    let visible_slots: i32 = 5.min(count as i32);
-    let half = visible_slots / 2;
     let center_x = c.w * 0.5;
     let dock_px = c.font(TypeRole::Action);
+    let anim_pos = ctx.state.anim_shelf_pos;
+    let wrap_ring = count > 4;
+    let center_slot = anim_pos.round() as i32;
+    let span: i32 = if wrap_ring { 3 } else { (count as i32).min(5) };
 
-    for offset in -half..=half {
-        let s_idx = ((idx as i32 + offset).rem_euclid(count as i32)) as usize;
-        if count < 5 && (idx as i32 + offset < 0 || idx as i32 + offset >= count as i32) {
+    for offset in -span..=span {
+        let raw_i = center_slot + offset;
+        if !wrap_ring && (raw_i < 0 || raw_i >= count as i32) {
+            continue;
+        }
+        let s_idx = raw_i.rem_euclid(count as i32) as usize;
+        let delta = if wrap_ring {
+            cyclic_delta(anim_pos, s_idx as f32, count)
+        } else {
+            s_idx as f32 - anim_pos
+        };
+        if delta.abs() > 2.82 {
+            continue;
+        }
+        // Smooth edge fade for sliding slots beyond ±2.15 so icons never pop at dock ends.
+        let edge_fade = (1.0 - ((delta.abs() - 2.15) / 0.65).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        if edge_fade <= 0.02 {
             continue;
         }
         let s = &ctx.state.shelves[s_idx];
-        let is_focus = offset == 0;
-        let icon_sz = if is_focus {
-            match ctx.state.config.highlight {
-                HighlightStyle::Lift => 112.0,
-                HighlightStyle::Bar => 104.0,
-                HighlightStyle::Border => 100.0,
-                HighlightStyle::None => 104.0,
-            }
-        } else {
-            84.0
+        let closeness = ease_out_cubic((1.0 - delta.abs().min(1.0)).max(0.0));
+        let is_focus = s_idx == idx;
+        let focus_sz = match ctx.state.config.highlight {
+            HighlightStyle::Lift => 112.0,
+            HighlightStyle::Bar => 104.0,
+            HighlightStyle::Border => 100.0,
+            HighlightStyle::None => 104.0,
         };
-        let cx = center_x + offset as f32 * slot_w;
-        let lift_y = if is_focus && ctx.state.config.highlight == HighlightStyle::Lift {
-            -10.0
+        let icon_sz = 84.0 + (focus_sz - 84.0) * closeness;
+        let cx = center_x + delta * slot_w;
+        let lift_y = if ctx.state.config.highlight == HighlightStyle::Lift {
+            -10.0 * closeness
         } else {
             0.0
         };
         let ix = cx - icon_sz * 0.5;
         let iy = dock_y + (112.0 - icon_sz) * 0.5 + lift_y;
 
-        if is_focus {
+        if closeness > 0.35 {
             match ctx.state.config.highlight {
                 HighlightStyle::Border => {
                     let ring = c.rect(ix - 12.0, iy - 12.0, icon_sz + 24.0, icon_sz + 24.0);
@@ -1108,7 +1297,10 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
                         ctx.state.config.corners,
                         c.s(20.0),
                         pal.surface,
-                        Some((pal.accent_ink, c.px(3.5))),
+                        Some((
+                            pal.accent_ink.with_alpha((255.0 * closeness) as u8),
+                            c.px(3.5),
+                        )),
                     );
                 }
                 HighlightStyle::Lift => {
@@ -1117,7 +1309,7 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
                         tile,
                         ctx.state.config.corners,
                         c.s(18.0),
-                        c.s(12.0),
+                        c.s(12.0 * closeness),
                         pal.dark,
                     );
                     ctx.shapes.panel(
@@ -1129,9 +1321,10 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
                     );
                 }
                 HighlightStyle::Bar => {
+                    let bw = 60.0 * (0.45 + 0.55 * closeness);
                     ctx.shapes.pill(
-                        c.rect(cx - 30.0, dock_y + 118.0, 60.0, 7.0),
-                        pal.accent_ink,
+                        c.rect(cx - bw * 0.5, dock_y + 118.0, bw, 7.0),
+                        pal.accent_ink.with_alpha((255.0 * closeness) as u8),
                         None,
                     );
                 }
@@ -1139,11 +1332,8 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
             }
         }
 
-        let tint = if is_focus {
-            Rgba::rgb(255, 255, 255)
-        } else {
-            Rgba::rgba(255, 255, 255, 165)
-        };
+        let base_a = 165.0 + 90.0 * closeness;
+        let tint = Rgba::rgba(255, 255, 255, (base_a * edge_fade).round() as u8);
         ctx.sprites
             .draw_still(&s.sprite_key, c.rect(ix, iy, icon_sz, icon_sz), tint);
 
@@ -1155,13 +1345,14 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         let lbl = ctx
             .fonts
             .fit_ellipsis(s.short_name(zh), c.s(slot_w - 14.0), dock_px, wt);
+        let lbl_col = if is_focus { pal.text } else { pal.text_dim };
         ctx.fonts.draw_centered(
             &lbl,
             c.x(cx),
             c.y(dock_y + 132.0),
             dock_px,
             wt,
-            if is_focus { pal.text } else { pal.text_dim },
+            lbl_col.with_alpha((lbl_col.a as f32 * edge_fade).round() as u8),
         );
     }
 }
@@ -1172,86 +1363,112 @@ fn draw_home_gallery(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     let count = ctx.state.shelves.len();
     let idx = ctx.state.shelf_idx;
     let center_x = c.w * 0.5;
+    let anim_pos = ctx.state.anim_shelf_pos;
+    let wrap_ring = count > 2;
 
     let hsz = 352.0;
+    let nsz = 192.0;
     let total_block_h = hsz + 130.0;
     let zone_top = 74.0;
     let zone_h = (c.h - 142.0).max(total_block_h);
     let hy = zone_top + (zone_h - total_block_h) * 0.45;
     let neighbor_offset = (c.w * 0.33).clamp(320.0, 420.0);
 
-    if count > 1 {
-        for dir in [-1i32, 1i32] {
-            if count == 2 && dir == -1 {
-                continue;
+    // Draw side items first, center focused item last for clean Z-ordering while gliding.
+    let mut order: Vec<(usize, f32)> = (0..count)
+        .filter_map(|i| {
+            let delta = if wrap_ring {
+                cyclic_delta(anim_pos, i as f32, count)
+            } else {
+                i as f32 - anim_pos
+            };
+            (delta.abs() <= 1.75).then_some((i, delta))
+        })
+        .collect();
+    order.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+
+    for (s_idx, delta) in order {
+        let s = ctx.state.shelves[s_idx].clone();
+        let closeness = ease_out_cubic((1.0 - delta.abs().min(1.0)).max(0.0));
+        let edge_fade = (1.0 - ((delta.abs() - 1.15) / 0.55).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        if edge_fade <= 0.02 {
+            continue;
+        }
+        let sz = nsz + (hsz - nsz) * closeness;
+        let cx = center_x + delta * neighbor_offset;
+        let x = cx - sz * 0.5;
+        let y = hy + (hsz - sz) * 0.5;
+        let is_focus = s_idx == idx;
+
+        if closeness > 0.45 {
+            match ctx.state.config.highlight {
+                HighlightStyle::Border => {
+                    let ring = c.rect(x - 14.0, y - 14.0, sz + 28.0, sz + 28.0);
+                    ctx.shapes.panel(
+                        ring,
+                        ctx.state.config.corners,
+                        c.s(28.0),
+                        pal.surface,
+                        Some((
+                            pal.accent_ink.with_alpha((255.0 * closeness) as u8),
+                            c.px(4.0),
+                        )),
+                    );
+                }
+                HighlightStyle::Lift => {
+                    let card = c.rect(x - 14.0, y - 14.0, sz + 28.0, sz + 28.0);
+                    ctx.shapes.soft_shadow(
+                        card,
+                        ctx.state.config.corners,
+                        c.s(28.0),
+                        c.s(14.0 * closeness),
+                        pal.dark,
+                    );
+                    ctx.shapes.panel(
+                        card,
+                        ctx.state.config.corners,
+                        c.s(28.0),
+                        pal.surface,
+                        Some((pal.hairline, c.px(1.5))),
+                    );
+                }
+                HighlightStyle::Bar => {
+                    ctx.shapes.pill(
+                        c.rect(
+                            cx - 42.0 * closeness,
+                            hy + hsz + 10.0,
+                            84.0 * closeness,
+                            8.0,
+                        ),
+                        pal.accent_ink.with_alpha((255.0 * closeness) as u8),
+                        None,
+                    );
+                }
+                HighlightStyle::None => {}
             }
-            let n_idx = ((idx as i32 + dir).rem_euclid(count as i32)) as usize;
-            let ns = &ctx.state.shelves[n_idx];
-            let nsz = 192.0;
-            let nx = center_x + dir as f32 * neighbor_offset - nsz * 0.5;
-            let ny = hy + (hsz - nsz) * 0.5;
-            ctx.sprites.draw_still(
-                &ns.sprite_key,
-                c.rect(nx, ny, nsz, nsz),
-                Rgba::rgba(255, 255, 255, 130),
-            );
+        }
+
+        let alpha = ((130.0 + 125.0 * closeness) * edge_fade).round() as u8;
+        let rect = c.rect(x, y, sz, sz);
+        if is_focus {
+            ctx.sprites
+                .draw_animated(&s.sprite_key, rect, Rgba::rgba(255, 255, 255, alpha));
+        } else {
+            ctx.sprites
+                .draw_still(&s.sprite_key, rect, Rgba::rgba(255, 255, 255, alpha));
             ctx.fonts.draw_centered(
-                ns.short_name(zh),
-                c.x(nx + nsz * 0.5),
-                c.y(ny + nsz + 18.0),
+                s.short_name(zh),
+                c.x(cx),
+                c.y(y + sz + 18.0),
                 c.font(TypeRole::Action),
                 Weight::Regular,
-                pal.text_dim,
+                pal.text_dim
+                    .with_alpha(((pal.text_dim.a as f32) * edge_fade).round() as u8),
             );
         }
     }
 
-    let shelf = ctx.state.shelves[idx].clone();
-    let hx = center_x - hsz * 0.5;
-    match ctx.state.config.highlight {
-        HighlightStyle::Border => {
-            let ring = c.rect(hx - 14.0, hy - 14.0, hsz + 28.0, hsz + 28.0);
-            ctx.shapes.panel(
-                ring,
-                ctx.state.config.corners,
-                c.s(28.0),
-                pal.surface,
-                Some((pal.accent_ink, c.px(4.0))),
-            );
-        }
-        HighlightStyle::Lift => {
-            let card = c.rect(hx - 14.0, hy - 14.0, hsz + 28.0, hsz + 28.0);
-            ctx.shapes.soft_shadow(
-                card,
-                ctx.state.config.corners,
-                c.s(28.0),
-                c.s(14.0),
-                pal.dark,
-            );
-            ctx.shapes.panel(
-                card,
-                ctx.state.config.corners,
-                c.s(28.0),
-                pal.surface,
-                Some((pal.hairline, c.px(1.5))),
-            );
-        }
-        HighlightStyle::Bar => {
-            ctx.shapes.pill(
-                c.rect(center_x - 42.0, hy + hsz + 10.0, 84.0, 8.0),
-                pal.accent_ink,
-                None,
-            );
-        }
-        HighlightStyle::None => {}
-    }
-
-    ctx.sprites.draw_animated(
-        &shelf.sprite_key,
-        c.rect(hx, hy, hsz, hsz),
-        Rgba::rgb(255, 255, 255),
-    );
-
+    let shelf = &ctx.state.shelves[idx];
     ctx.fonts.draw_centered(
         shelf.full_name(zh),
         c.x(center_x),
@@ -1841,6 +2058,16 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         0
     };
     let row_px = c.font(TypeRole::Row);
+    let focus_slot = ctx.state.item_idx.saturating_sub(scroll_first);
+    let anim_slot = glide_row_slot(ctx.state, focus_slot, ctx.dt);
+    let hl_rect = c.rect(list_x, top_y + anim_slot * row_h, list_w, row_h - 6.0);
+    ctx.shapes.panel(
+        hl_rect,
+        ctx.state.config.corners,
+        c.s(14.0),
+        pal.accent,
+        None,
+    );
 
     for slot in 0..visible_rows {
         let i = scroll_first + slot;
@@ -1851,16 +2078,6 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         let is_focus = i == ctx.state.item_idx;
         let ry = top_y + slot as f32 * row_h;
         let row_rect = c.rect(list_x, ry, list_w, row_h - 6.0);
-
-        if is_focus {
-            ctx.shapes.panel(
-                row_rect,
-                ctx.state.config.corners,
-                c.s(14.0),
-                pal.accent,
-                None,
-            );
-        }
 
         let fg = if is_focus {
             pal.on_accent
@@ -1999,6 +2216,33 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         Weight::Regular,
         pal.text_dim,
     );
+    let status_pill: Option<(&str, Rgba)> = if app.running {
+        Some((pick(lang, "Running", "后台运行中"), pal.accent_ink))
+    } else if app.has_update {
+        Some((pick(lang, "Update Available", "有可用更新"), pal.accent_ink))
+    } else if ctx.state.config.favorites.contains(&app.id) {
+        Some((pick(lang, "Favorited", "已收藏"), pal.favorite))
+    } else {
+        None
+    };
+    if let Some((txt, fg)) = status_pill
+        && info_y + 104.0 < c.h - 56.0
+    {
+        let sz = c.font(TypeRole::Badge);
+        let pw = ctx.fonts.measure(txt, sz, Weight::Regular) / c.scale + 24.0;
+        let px = right_x + (right_w - pw) * 0.5;
+        let _ = draw_status_pill(
+            c,
+            pal,
+            ctx.fonts,
+            ctx.shapes,
+            px,
+            info_y + 72.0,
+            txt,
+            pal.surface,
+            fg,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2273,6 +2517,7 @@ fn draw_setup_guide_modal(
         c,
         pal,
         state.config.corners,
+        state.modal_t,
         shapes,
         (c.w - 64.0).min(944.0),
         (c.h - 84.0).min(656.0),
@@ -2407,6 +2652,7 @@ fn draw_welcome_modal(
         c,
         pal,
         state.config.corners,
+        state.modal_t,
         shapes,
         (c.w - 64.0).min(944.0),
         (c.h - 84.0).min(656.0),
@@ -2544,12 +2790,14 @@ fn draw_welcome_modal(
 // Quick Search & A–Z Filter Modal (`Modal::Search`)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn draw_search_modal(
     c: &Canvas,
     pal: &Palette,
     filter_idx: usize,
     row: usize,
-    state: &AppState,
+    state: &mut AppState,
+    dt: f32,
     fonts: &FontBank,
     shapes: &mut ShapeAtlas,
 ) {
@@ -2559,12 +2807,17 @@ fn draw_search_modal(
         c,
         pal,
         state.config.corners,
+        state.modal_t,
         shapes,
         (c.w - 64.0).min(944.0),
         (c.h - 84.0).min(660.0),
     );
 
-    let matches = state.search_matches(filter_idx);
+    let matches: Vec<AppItem> = state
+        .search_matches(filter_idx)
+        .into_iter()
+        .cloned()
+        .collect();
     fonts.draw(
         pick(lang, "Quick Search", "快速检索"),
         c.x(f.mx + 32.0),
@@ -2592,7 +2845,7 @@ fn draw_search_modal(
         pal.text_dim,
     );
 
-    // Natural left-aligned sliding 12-slot A–Z letter ribbon with edge cues (`‹` / `›`).
+    // Natural left-aligned sliding 12-slot A–Z letter ribbon with populated cues + `‹` / `›`.
     let rib_y = f.my + 80.0;
     let rib_h = 46.0;
     let rib_x = f.mx + 28.0;
@@ -2643,6 +2896,7 @@ fn draw_search_modal(
     for s in 0..vis_slots {
         let idx = win_start + s;
         let is_cur = idx == filter_idx;
+        let has_items = is_cur || state.search_slot_has_matches(idx);
         let sx = inner_x + s as f32 * slot_w;
         let label = match SEARCH_FILTERS[idx] {
             "All" => pick(lang, "All", "全部"),
@@ -2657,18 +2911,33 @@ fn draw_search_modal(
                 pal.accent,
                 None,
             );
+        } else if has_items && idx >= 2 {
+            // Subtle populated-letter dot cue so users spot letters with apps instantly.
+            shapes.circle(
+                c.x(sx + slot_w * 0.5),
+                c.y(rib_y + rib_h - 5.5),
+                c.s(2.4).max(1.5),
+                pal.accent_ink.with_alpha(180),
+            );
         }
+        let col = if is_cur {
+            pal.on_accent
+        } else if has_items {
+            pal.text_soft
+        } else {
+            pal.text_dim.with_alpha(105)
+        };
         fonts.draw_centered(
             label,
             c.x(sx + slot_w * 0.5),
-            c.y(rib_y) + (c.s(rib_h) - act_px) * 0.48,
+            c.y(rib_y) + (c.s(rib_h) - act_px) * 0.45,
             act_px,
             if is_cur {
                 Weight::Bold
             } else {
                 Weight::Regular
             },
-            if is_cur { pal.on_accent } else { pal.text_dim },
+            col,
         );
     }
 
@@ -2693,6 +2962,19 @@ fn draw_search_modal(
             0
         };
         let sb_pad = if matches.len() > max_vis { 14.0 } else { 0.0 };
+        let anim_slot = glide_row_slot(state, sel_idx.saturating_sub(first), dt);
+        shapes.panel(
+            c.rect(
+                f.mx + 28.0,
+                list_y + anim_slot * row_h,
+                f.mw - 56.0 - sb_pad,
+                row_h - 6.0,
+            ),
+            state.config.corners,
+            c.s(14.0),
+            pal.accent,
+            None,
+        );
         let row_px = c.font(TypeRole::Row);
         let meta_px = c.font(TypeRole::Action);
         for slot in 0..max_vis {
@@ -2701,9 +2983,6 @@ fn draw_search_modal(
             let selected = idx == sel_idx;
             let ry = list_y + slot as f32 * row_h;
             let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 6.0);
-            if selected {
-                shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
-            }
             let fg = if selected {
                 pal.on_accent
             } else {
@@ -2791,7 +3070,7 @@ fn draw_search_modal(
         pick(lang, "Close", "关闭"),
         false,
         false,
-    ) + 18.0;
+    ) + 16.0;
     hx += draw_key_hint(
         c,
         pal,
@@ -2803,7 +3082,19 @@ fn draw_search_modal(
         pick(lang, "Letter", "字母"),
         true,
         false,
-    ) + 18.0;
+    ) + 16.0;
+    hx += draw_key_hint(
+        c,
+        pal,
+        fonts,
+        shapes,
+        hx,
+        mfy,
+        "L1/R1",
+        pick(lang, "Jump", "快跳"),
+        true,
+        false,
+    ) + 16.0;
     hx += draw_key_hint(
         c,
         pal,
@@ -2815,7 +3106,7 @@ fn draw_search_modal(
         pick(lang, "Fav", "收藏"),
         false,
         false,
-    ) + 18.0;
+    ) + 16.0;
     let _ = draw_key_hint(
         c,
         pal,
@@ -2834,11 +3125,13 @@ fn draw_search_modal(
 // Shelf Manager Modal (`Modal::ShelfManager`)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn draw_shelf_manager_modal(
     c: &Canvas,
     pal: &Palette,
     row: usize,
-    state: &AppState,
+    state: &mut AppState,
+    dt: f32,
     fonts: &FontBank,
     shapes: &mut ShapeAtlas,
 ) {
@@ -2848,6 +3141,7 @@ fn draw_shelf_manager_modal(
         c,
         pal,
         state.config.corners,
+        state.modal_t,
         shapes,
         (c.w - 64.0).min(944.0),
         (c.h - 84.0).min(660.0),
@@ -2884,6 +3178,21 @@ fn draw_shelf_manager_modal(
         );
     }
     let sb_pad = if all.len() > max_vis { 14.0 } else { 0.0 };
+    if !all.is_empty() {
+        let anim_slot = glide_row_slot(state, sel_idx.saturating_sub(first), dt);
+        shapes.panel(
+            c.rect(
+                f.mx + 28.0,
+                list_y + anim_slot * row_h,
+                f.mw - 56.0 - sb_pad,
+                row_h - 6.0,
+            ),
+            state.config.corners,
+            c.s(14.0),
+            pal.accent,
+            None,
+        );
+    }
     let row_px = c.font(TypeRole::Row);
     let val_px = c.font(TypeRole::Body);
 
@@ -2894,9 +3203,6 @@ fn draw_shelf_manager_modal(
         let hidden = state.config.is_shelf_hidden(&shelf.key);
         let ry = list_y + slot as f32 * row_h;
         let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 6.0);
-        if selected {
-            shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
-        }
         let fg = if selected {
             pal.on_accent
         } else if hidden {
@@ -3022,7 +3328,8 @@ fn draw_menu_modal(
     pal: &Palette,
     tab: MenuTab,
     row: usize,
-    state: &AppState,
+    state: &mut AppState,
+    dt: f32,
     host: &HostClient,
     audio: &AudioEngine,
     fonts: &FontBank,
@@ -3033,6 +3340,7 @@ fn draw_menu_modal(
         c,
         pal,
         state.config.corners,
+        state.modal_t,
         shapes,
         (c.w - 64.0).min(944.0),
         (c.h - 84.0).min(660.0),
@@ -3081,14 +3389,14 @@ fn draw_menu_modal(
             },
             if active { pal.text } else { pal.text_dim },
         );
-        if active {
-            shapes.pill(
-                c.rect(tcx - 28.0, tab_y + 42.0, 56.0, 6.0),
-                pal.accent_ink,
-                None,
-            );
-        }
     }
+    // Gliding active tab underline pill (`anim_menu_tab`)
+    let bar_cx = tabs_x0 + (state.anim_menu_tab + 0.5) * slot_w;
+    shapes.pill(
+        c.rect(bar_cx - 28.0, tab_y + 42.0, 56.0, 6.0),
+        pal.accent_ink,
+        None,
+    );
 
     shapes.rect(
         c.rect(f.mx + 24.0, tab_y + 56.0, f.mw - 48.0, 2.0),
@@ -3099,25 +3407,42 @@ fn draw_menu_modal(
     let list_y = tab_y + 70.0;
     let row_h = 64.0;
     let max_vis = ((f.mh - 160.0) / row_h).floor().max(4.0) as usize;
-    let first = if row >= max_vis { row - max_vis + 1 } else { 0 };
+    let sel_row = row.min(rows.len().saturating_sub(1));
+    let first = if sel_row >= max_vis {
+        sel_row - max_vis + 1
+    } else {
+        0
+    };
     let sb_pad = if rows.len() > max_vis { 14.0 } else { 0.0 };
+    if let Some(sel_item) = rows.get(sel_row) {
+        let anim_slot = glide_row_slot(state, sel_row.saturating_sub(first), dt);
+        let fill = if sel_item.destructive {
+            pal.warning
+        } else {
+            pal.accent
+        };
+        shapes.panel(
+            c.rect(
+                f.mx + 24.0,
+                list_y + anim_slot * row_h,
+                f.mw - 48.0 - sb_pad,
+                row_h - 6.0,
+            ),
+            state.config.corners,
+            c.s(14.0),
+            fill,
+            None,
+        );
+    }
     let row_px = c.font(TypeRole::Row);
     let val_px = c.font(TypeRole::Body);
 
     for slot in 0..max_vis {
         let idx = first + slot;
         let Some(item) = rows.get(idx) else { break };
-        let selected = idx == row;
+        let selected = idx == sel_row;
         let ry = list_y + slot as f32 * row_h;
         let rrect = c.rect(f.mx + 24.0, ry, f.mw - 48.0 - sb_pad, row_h - 6.0);
-        if selected {
-            let fill = if item.destructive {
-                pal.warning
-            } else {
-                pal.accent
-            };
-            shapes.panel(rrect, state.config.corners, c.s(14.0), fill, None);
-        }
         let fg = if selected {
             if item.destructive {
                 Rgba::rgb(245, 244, 238)
@@ -3139,11 +3464,64 @@ fn draw_menu_modal(
             pal.text
         };
 
-        let val_fit = fonts.fit_ellipsis(&item.value, c.s(f.mw * 0.42), val_px, Weight::Bold);
-        let val_w_u = fonts.measure(&val_fit, val_px, Weight::Bold) / c.scale;
+        let right_edge_u = f.mx + f.mw - 44.0 - sb_pad;
+        let widget = item.widget(state);
+        let right_reserve_u = match widget {
+            MenuWidget::Toggle(on) => {
+                draw_toggle_pill(
+                    c,
+                    pal,
+                    shapes,
+                    right_edge_u,
+                    rrect.y + rrect.height * 0.5,
+                    on,
+                    selected,
+                    item.enabled,
+                );
+                72.0
+            }
+            MenuWidget::Meter(pct) => {
+                let pct_txt = format!("{pct}%");
+                let pct_w = (fonts.measure(&pct_txt, val_px, Weight::Bold) / c.scale).max(58.0);
+                fonts.draw_right(
+                    &pct_txt,
+                    c.x(right_edge_u),
+                    rrect.y + (rrect.height - val_px) * 0.48,
+                    val_px,
+                    Weight::Bold,
+                    val_fg,
+                );
+                draw_inline_meter(
+                    c,
+                    pal,
+                    shapes,
+                    right_edge_u - pct_w - 14.0,
+                    rrect.y + rrect.height * 0.5,
+                    pct,
+                    selected,
+                    item.enabled,
+                );
+                pct_w + 132.0
+            }
+            MenuWidget::Text => {
+                let val_fit =
+                    fonts.fit_ellipsis(&item.value, c.s(f.mw * 0.42), val_px, Weight::Bold);
+                let val_w_u = fonts.measure(&val_fit, val_px, Weight::Bold) / c.scale;
+                fonts.draw_right(
+                    &val_fit,
+                    c.x(right_edge_u),
+                    rrect.y + (rrect.height - val_px) * 0.48,
+                    val_px,
+                    Weight::Bold,
+                    val_fg,
+                );
+                val_w_u
+            }
+        };
+
         let lbl_fit = fonts.fit_ellipsis(
             &item.label,
-            c.s((f.mw - 108.0 - sb_pad - val_w_u).max(160.0)),
+            c.s((f.mw - 108.0 - sb_pad - right_reserve_u).max(160.0)),
             row_px,
             if selected {
                 Weight::Bold
@@ -3162,14 +3540,6 @@ fn draw_menu_modal(
                 Weight::Regular
             },
             fg,
-        );
-        fonts.draw_right(
-            &val_fit,
-            c.x(f.mx + f.mw - 44.0 - sb_pad),
-            rrect.y + (rrect.height - val_px) * 0.48,
-            val_px,
-            Weight::Bold,
-            val_fg,
         );
     }
     draw_scrollbar(
@@ -3244,11 +3614,13 @@ fn draw_menu_modal(
 // Store Picks Modal (`Modal::StorePicks`)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn draw_store_picks_modal(
     c: &Canvas,
     pal: &Palette,
     row: usize,
-    state: &AppState,
+    state: &mut AppState,
+    dt: f32,
     fonts: &FontBank,
     shapes: &mut ShapeAtlas,
 ) {
@@ -3257,6 +3629,7 @@ fn draw_store_picks_modal(
         c,
         pal,
         state.config.corners,
+        state.modal_t,
         shapes,
         (c.w - 64.0).min(944.0),
         (c.h - 84.0).min(660.0),
@@ -3350,15 +3723,31 @@ fn draw_store_picks_modal(
                 let row_px = c.font(TypeRole::Row);
                 let val_px = c.font(TypeRole::Action);
 
+                let anim_slot = glide_slot(
+                    &mut state.anim_row_slot,
+                    &mut state.anim_row_snap,
+                    sel - first,
+                    dt,
+                );
+                shapes.panel(
+                    c.rect(
+                        f.mx + 28.0,
+                        list_y + anim_slot * row_h,
+                        f.mw - 56.0 - sb_pad,
+                        row_h - 6.0,
+                    ),
+                    state.config.corners,
+                    c.s(14.0),
+                    pal.accent,
+                    None,
+                );
+
                 for slot in 0..max_vis {
                     let idx = first + slot;
                     let Some(item) = picks.get(idx) else { break };
                     let selected = idx == sel;
                     let ry = list_y + slot as f32 * row_h;
                     let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 6.0);
-                    if selected {
-                        shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
-                    }
                     let swatch = item
                         .color
                         .as_deref()
@@ -3513,7 +3902,8 @@ fn draw_files_modal(
     path: &[String],
     row: usize,
     confirm_rm: bool,
-    state: &AppState,
+    state: &mut AppState,
+    dt: f32,
     host: &HostClient,
     fonts: &FontBank,
     shapes: &mut ShapeAtlas,
@@ -3523,6 +3913,7 @@ fn draw_files_modal(
         c,
         pal,
         state.config.corners,
+        state.modal_t,
         shapes,
         (c.w - 64.0).min(944.0),
         (c.h - 84.0).min(660.0),
@@ -3636,6 +4027,26 @@ fn draw_files_modal(
         let row_px = c.font(TypeRole::Row);
         let val_px = c.font(TypeRole::Action);
 
+        let fill = if confirm_rm { pal.warning } else { pal.accent };
+        let anim_slot = glide_slot(
+            &mut state.anim_row_slot,
+            &mut state.anim_row_snap,
+            sel - first,
+            dt,
+        );
+        shapes.panel(
+            c.rect(
+                f.mx + 28.0,
+                list_y + anim_slot * row_h,
+                f.mw - 56.0 - sb_pad,
+                row_h - 6.0,
+            ),
+            state.config.corners,
+            c.s(14.0),
+            fill,
+            None,
+        );
+
         for slot in 0..max_vis {
             let idx = first + slot;
             let Some(entry) = state.ext_entries.get(idx) else {
@@ -3644,10 +4055,6 @@ fn draw_files_modal(
             let selected = idx == sel;
             let ry = list_y + slot as f32 * row_h;
             let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 6.0);
-            if selected {
-                let fill = if confirm_rm { pal.warning } else { pal.accent };
-                shapes.panel(rrect, state.config.corners, c.s(14.0), fill, None);
-            }
             let fg = if selected {
                 if confirm_rm {
                     Rgba::rgb(245, 244, 238)
@@ -3804,12 +4211,14 @@ fn draw_files_modal(
 // Save Vault Modal (`Modal::Saves`, `saves.manage`)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn draw_saves_modal(
     c: &Canvas,
     pal: &Palette,
     row: usize,
     confirm_clear: bool,
-    state: &AppState,
+    state: &mut AppState,
+    dt: f32,
     fonts: &FontBank,
     shapes: &mut ShapeAtlas,
 ) {
@@ -3818,6 +4227,7 @@ fn draw_saves_modal(
         c,
         pal,
         state.config.corners,
+        state.modal_t,
         shapes,
         (c.w - 64.0).min(944.0),
         (c.h - 84.0).min(660.0),
@@ -3880,6 +4290,30 @@ fn draw_saves_modal(
         let row_px = c.font(TypeRole::Row);
         let val_px = c.font(TypeRole::Action);
 
+        let fill = if confirm_clear {
+            pal.warning
+        } else {
+            pal.accent
+        };
+        let anim_slot = glide_slot(
+            &mut state.anim_row_slot,
+            &mut state.anim_row_snap,
+            sel - first,
+            dt,
+        );
+        shapes.panel(
+            c.rect(
+                f.mx + 28.0,
+                list_y + anim_slot * row_h,
+                f.mw - 56.0 - sb_pad,
+                row_h - 6.0,
+            ),
+            state.config.corners,
+            c.s(14.0),
+            fill,
+            None,
+        );
+
         for slot in 0..max_vis {
             let idx = first + slot;
             let Some(entry) = state.saves_list.get(idx) else {
@@ -3888,14 +4322,6 @@ fn draw_saves_modal(
             let selected = idx == sel;
             let ry = list_y + slot as f32 * row_h;
             let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 6.0);
-            if selected {
-                let fill = if confirm_clear {
-                    pal.warning
-                } else {
-                    pal.accent
-                };
-                shapes.panel(rrect, state.config.corners, c.s(14.0), fill, None);
-            }
             let fg = if selected {
                 if confirm_clear {
                     Rgba::rgb(245, 244, 238)
@@ -4022,12 +4448,14 @@ fn draw_saves_modal(
 // Storage & Package Manager Modal (`Modal::Storage`, `packages.manage`)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn draw_storage_modal(
     c: &Canvas,
     pal: &Palette,
     row: usize,
     confirm_uninstall: bool,
-    state: &AppState,
+    state: &mut AppState,
+    dt: f32,
     fonts: &FontBank,
     shapes: &mut ShapeAtlas,
 ) {
@@ -4036,6 +4464,7 @@ fn draw_storage_modal(
         c,
         pal,
         state.config.corners,
+        state.modal_t,
         shapes,
         (c.w - 64.0).min(944.0),
         (c.h - 84.0).min(660.0),
@@ -4150,20 +4579,36 @@ fn draw_storage_modal(
             let sb_pad = if info.apps.len() > max_vis { 14.0 } else { 0.0 };
             let row_px = c.font(TypeRole::Row);
             let val_px = c.font(TypeRole::Body);
+            let fill = if confirm_uninstall {
+                pal.warning
+            } else {
+                pal.accent
+            };
+            let anim_slot = glide_slot(
+                &mut state.anim_row_slot,
+                &mut state.anim_row_snap,
+                sel - first,
+                dt,
+            );
+            shapes.panel(
+                c.rect(
+                    f.mx + 28.0,
+                    list_y + anim_slot * row_h,
+                    f.mw - 56.0 - sb_pad,
+                    row_h - 6.0,
+                ),
+                state.config.corners,
+                c.s(14.0),
+                fill,
+                None,
+            );
+
             for slot in 0..max_vis {
                 let idx = first + slot;
                 let Some(pkg) = info.apps.get(idx) else { break };
                 let selected = idx == sel;
                 let ry = list_y + slot as f32 * row_h;
                 let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 6.0);
-                if selected {
-                    let fill = if confirm_uninstall {
-                        pal.warning
-                    } else {
-                        pal.accent
-                    };
-                    shapes.panel(rrect, state.config.corners, c.s(14.0), fill, None);
-                }
                 let fg = if selected {
                     if confirm_uninstall {
                         Rgba::rgb(245, 244, 238)
@@ -4294,6 +4739,7 @@ fn draw_downloads_modal(
         c,
         pal,
         state.config.corners,
+        state.modal_t,
         shapes,
         (c.w - 64.0).min(944.0),
         (c.h - 84.0).min(660.0),
@@ -4488,11 +4934,13 @@ fn draw_downloads_modal(
 // Background Services Modal (`Modal::Services`)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn draw_services_modal(
     c: &Canvas,
     pal: &Palette,
     row: usize,
-    state: &AppState,
+    state: &mut AppState,
+    dt: f32,
     fonts: &FontBank,
     shapes: &mut ShapeAtlas,
 ) {
@@ -4502,6 +4950,7 @@ fn draw_services_modal(
         c,
         pal,
         state.config.corners,
+        state.modal_t,
         shapes,
         (c.w - 64.0).min(944.0),
         (c.h - 84.0).min(660.0),
@@ -4517,7 +4966,7 @@ fn draw_services_modal(
     );
     shapes.rect(c.rect(f.mx + 28.0, f.my + 78.0, f.mw - 56.0, 2.0), pal.edge);
 
-    let svcs = state.installed_services();
+    let svcs: Vec<AppItem> = state.installed_services().into_iter().cloned().collect();
     let list_y = f.my + 94.0;
     if svcs.is_empty() {
         draw_modal_notice(
@@ -4541,15 +4990,31 @@ fn draw_services_modal(
         let sb_pad = if svcs.len() > max_vis { 14.0 } else { 0.0 };
         let row_px = c.font(TypeRole::Row);
         let val_px = c.font(TypeRole::Body);
+        let anim_slot = glide_slot(
+            &mut state.anim_row_slot,
+            &mut state.anim_row_snap,
+            sel - first,
+            dt,
+        );
+        shapes.panel(
+            c.rect(
+                f.mx + 28.0,
+                list_y + anim_slot * row_h,
+                f.mw - 56.0 - sb_pad,
+                row_h - 6.0,
+            ),
+            state.config.corners,
+            c.s(14.0),
+            pal.accent,
+            None,
+        );
+
         for slot in 0..max_vis {
             let idx = first + slot;
             let Some(svc) = svcs.get(idx) else { break };
             let selected = idx == sel;
             let ry = list_y + slot as f32 * row_h;
             let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 6.0);
-            if selected {
-                shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
-            }
             let fg = if selected {
                 pal.on_accent
             } else {
@@ -4650,11 +5115,13 @@ fn draw_services_modal(
 // Permissions Status Modal (`Modal::Permissions`)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn draw_permissions_modal(
     c: &Canvas,
     pal: &Palette,
     row: usize,
-    state: &AppState,
+    state: &mut AppState,
+    dt: f32,
     host: &HostClient,
     fonts: &FontBank,
     shapes: &mut ShapeAtlas,
@@ -4664,6 +5131,7 @@ fn draw_permissions_modal(
         c,
         pal,
         state.config.corners,
+        state.modal_t,
         shapes,
         (c.w - 64.0).min(944.0),
         (c.h - 84.0).min(660.0),
@@ -4707,6 +5175,25 @@ fn draw_permissions_modal(
     let row_px = c.font(TypeRole::Row);
     let val_px = c.font(TypeRole::Action);
 
+    let anim_slot = glide_slot(
+        &mut state.anim_row_slot,
+        &mut state.anim_row_snap,
+        sel - first,
+        dt,
+    );
+    shapes.panel(
+        c.rect(
+            f.mx + 28.0,
+            list_y + anim_slot * row_h,
+            f.mw - 56.0 - sb_pad,
+            row_h - 6.0,
+        ),
+        state.config.corners,
+        c.s(14.0),
+        pal.accent,
+        None,
+    );
+
     for slot in 0..max_vis {
         let idx = first + slot;
         let Some(&(perm, en_lbl, zh_lbl)) = ALL_PERMISSIONS.get(idx) else {
@@ -4716,9 +5203,6 @@ fn draw_permissions_modal(
         let granted = host.can(perm);
         let ry = list_y + slot as f32 * row_h;
         let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 6.0);
-        if selected {
-            shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
-        }
         let fg = if selected {
             pal.on_accent
         } else {
@@ -4842,11 +5326,13 @@ fn draw_modal_notice(
 // Live Dual Theme Preview Editor (`Modal::ThemeEditor`)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn draw_theme_editor_modal(
     c: &Canvas,
     pal: &Palette,
     row: usize,
-    state: &AppState,
+    state: &mut AppState,
+    dt: f32,
     fonts: &FontBank,
     shapes: &mut ShapeAtlas,
 ) {
@@ -4855,6 +5341,7 @@ fn draw_theme_editor_modal(
         c,
         pal,
         state.config.corners,
+        state.modal_t,
         shapes,
         (c.w - 64.0).min(944.0),
         (c.h - 82.0).min(684.0),
@@ -4918,13 +5405,29 @@ fn draw_theme_editor_modal(
     let row_h = 58.0;
     let row_px = c.font(TypeRole::Row);
     let val_px = c.font(TypeRole::Body);
+    let anim_slot = glide_slot(
+        &mut state.anim_row_slot,
+        &mut state.anim_row_snap,
+        row.min(ThemeRowKind::ALL.len() - 1),
+        dt,
+    );
+    shapes.panel(
+        c.rect(
+            f.mx + 24.0,
+            list_y + anim_slot * row_h,
+            f.mw - 48.0,
+            row_h - 6.0,
+        ),
+        state.config.corners,
+        c.s(13.0),
+        pal.accent,
+        None,
+    );
+
     for (i, &kind) in ThemeRowKind::ALL.iter().enumerate() {
         let selected = i == row;
         let ry = list_y + i as f32 * row_h;
         let rrect = c.rect(f.mx + 24.0, ry, f.mw - 48.0, row_h - 6.0);
-        if selected {
-            shapes.panel(rrect, state.config.corners, c.s(13.0), pal.accent, None);
-        }
         let (lbl, val) = theme_row_label_value(kind, &state.config, lang);
         let fg = if selected {
             pal.on_accent
@@ -5134,6 +5637,7 @@ fn draw_app_details_modal(
         c,
         pal,
         ctx.state.config.corners,
+        ctx.state.modal_t,
         ctx.shapes,
         (c.w - 84.0).min(880.0),
         (c.h - 104.0).min(568.0),
@@ -5283,6 +5787,7 @@ fn draw_licenses_modal(
         c,
         pal,
         state.config.corners,
+        state.modal_t,
         shapes,
         (c.w - 64.0).min(944.0),
         (c.h - 84.0).min(660.0),
