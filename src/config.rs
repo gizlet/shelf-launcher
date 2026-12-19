@@ -5,7 +5,7 @@
 
 use crate::design::{
     Accent, Appearance, Corners, DarkTone, HighlightStyle, HomeLayout, LightTone, ShelfView,
-    SoundVoice,
+    SoundVoice, TextSize,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -70,6 +70,7 @@ pub struct LauncherConfig {
     pub bgm_enabled: bool,
     pub bgm_volume: u8,
     pub bgm_track: usize,
+    pub text_size: TextSize,
     pub language: LanguageChoice,
     pub favorites: BTreeSet<String>,
     pub hidden_shelves: BTreeSet<String>,
@@ -99,6 +100,7 @@ impl Default for LauncherConfig {
             bgm_enabled: true,
             bgm_volume: 45,
             bgm_track: 0,
+            text_size: TextSize::Standard,
             language: LanguageChoice::Auto,
             favorites: BTreeSet::new(),
             hidden_shelves: BTreeSet::new(),

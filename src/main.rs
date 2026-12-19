@@ -19,7 +19,7 @@ use gizlet_device_input::{Button, Input};
 use raylib_sys as rl;
 use shelf_launcher::audio::{AudioEngine, OtherAudio};
 use shelf_launcher::config::LauncherConfig;
-use shelf_launcher::design::{Appearance, HomeLayout, ShelfView};
+use shelf_launcher::design::{Appearance, HomeLayout, ShelfView, TextSize};
 use shelf_launcher::fonts::FontBank;
 use shelf_launcher::host::{HostClient, StartupHost};
 use shelf_launcher::qr::QrCache;
@@ -651,6 +651,27 @@ fn run_capture(
             )?
             .total_vertices(),
         );
+        // Verify ExtraLarge font size preset in Display settings tab (zero clipping/overflow).
+        let prev_text_size = state.config.text_size;
+        state.config.text_size = TextSize::ExtraLarge;
+        state.screen = Screen::Home;
+        state.modal = Modal::Menu {
+            tab: MenuTab::Display,
+            row: 2,
+        };
+        worst_verts = worst_verts.max(
+            snap(
+                "extra-menu-display-xl.png",
+                state,
+                host,
+                fonts,
+                sprites,
+                shapes,
+                qr,
+            )?
+            .total_vertices(),
+        );
+        state.config.text_size = prev_text_size;
     }
 
     println!(

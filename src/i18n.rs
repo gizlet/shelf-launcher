@@ -6,7 +6,7 @@
 use crate::config::{LanguageChoice, SortMode};
 use crate::design::{
     Accent, Appearance, Corners, DarkTone, HighlightStyle, HomeLayout, LightTone, ShelfView,
-    SoundVoice,
+    SoundVoice, TextSize,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +38,7 @@ impl Lang {
 /// Complete set of Simplified Chinese & fullwidth punctuation characters used across the UI,
 /// pre-seeded once at startup so no screen, modal, or toast ever renders `?` or triggers a
 /// mid-session glyph atlas rebuild (`kb/gizlet/raylib-perf.html` §04.6).
-pub const ZH_UI_SEED: &str = "©°·×–—•…›、。「」『』【】一三上下不与且世个中为主义乐书予二于互交亮从仓他代以件任份企休传住体何作使例保信停储像儿光入全公六关其具典内再冷出分切列刚删别到制刷前加务动助包匹区协单卡即卸压原发取口只可台号司吃合吉同名后含启品商器回因图圆在地块型域基堂墨士声备复外多夜大天夹始媒子字存孤安完官定客容导寿封射小少尚局屏展属山岛工已布幕并序库应底店度廊建开式引弹强当录往循微快态性总恢情感戏成我或战户打执扫扳找择持按换据捷授掌排接控推插搜播操支收放效数整文新方无日时明星映昨是昼显普晴暂暖暮曲更最月有服期木未本朱机权材束条极构架柠查标样格框案档检棋植模樱橙次欢款歌止正此步母气池沙没法泡浅测浮海消深清游源演灯灰炭点烧焦版物状独玉王玩现玻理璃生用电画界留略疾白的盒盘目直看眠码硬确碧示祥禁秒称移空窗立站童端第策筛简管箱粉精系素索紫红级纸组经结络统维绿网置署群翠翻聚胃背脊自至致色节范荐菜蓝蔚藏行衍表袋装要见观规视览角解言计认议设访识试该详语请读调谜谢谷质起超足跃跟跳转软载输过迎运近返进连退选通速造遵部配里重量钟银键长闭问闲间队限除险随隐零需青静面音页顶项预领题餐馆首驰验骑高鹅黄黑默！（），：；？";
+pub const ZH_UI_SEED: &str = "©°·×–—•…‹›、。「」『』【】一三上下不与且世个中为主义乐书予二于互交亮从仓他代以件任份企休传住体何作使例保信偏停储像儿光入全公六关其具典内再冷准出分切列刚删别到制刷前加务动助包匹区协单卡即卸压原发取口只可台号司吃合吉同名后含启品商器回因图圆在地块型域基堂墨士声备复外多夜大天夹始媒子字存孤安完官定客容导寿封射小少尚局屏展属山岛工已布幕并序库应底店度廊建开式引弹强当录往循微快态性总恢情感戏成我或战户打执扫扳找择持按换据捷授掌排接控推插搜播操支收放效数整文新方无日时明星映昨是昼显普晴暂暖暮曲更最月有服期木未本朱机权材束条极构架柠查标样格框案档检棋植模樱橙次欢款歌止正此步母气池沙没法泡浅测浮海消深清游源演灯灰炭点烧焦版物状独玉王玩现玻理璃生用电画界留略疾白的盒盘目直看眠码硬确碧示祥禁秒称移空窗立站童端第策筛简管箱粉精系素索紫红级纸组经结络统维绿网置署群翠翻聚胃背脊自至致色节范荐菜蓝蔚藏行衍表袋装要见观规视览角解言计认议设访识试该详语请读调谜谢谷质起超足跃跟跳转软载输过迎运近返进连退选通速造遵部配里重量钟银键长闭问闲间队限除险随隐零需青静面音页顶项预领题餐馆首驰验骑高鹅黄黑默！（），：；？";
 
 pub fn pick<'a>(lang: Lang, en: &'a str, zh: &'a str) -> &'a str {
     if lang.is_zh() { zh } else { en }
@@ -185,6 +185,14 @@ pub fn sound_voice_name(lang: Lang, v: SoundVoice) -> &'static str {
     }
 }
 
+pub fn text_size_name(lang: Lang, v: TextSize) -> &'static str {
+    match v {
+        TextSize::Standard => pick(lang, "Standard", "标准"),
+        TextSize::Large => pick(lang, "Large", "偏大"),
+        TextSize::ExtraLarge => pick(lang, "Extra Large", "超大"),
+    }
+}
+
 pub fn lang_choice_name(lang: Lang, v: LanguageChoice) -> &'static str {
     match v {
         LanguageChoice::Auto => pick(lang, "System", "跟随系统"),
@@ -248,7 +256,7 @@ pub fn welcome_lines(lang: Lang) -> Vec<&'static str> {
             "Design system, console sprites, and UI sounds derive from ZyperOS by Tarik Caramanico (GPL-3.0-only), with all ZyperOS marks and mascot removed.",
             "Website: https://zyperos.com",
             "Source:  https://github.com/tarikbc/ZyperOS",
-            "Tips: START switches layouts · X searches · SELECT opens Tools · Hold SELECT 1s at boot for Home.",
+            "START: layouts · X: search · SELECT: menu · Hold SELECT 1s at boot for Home.",
         ]
     }
 }

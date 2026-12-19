@@ -1,7 +1,7 @@
 [package]
 name = "shelf-launcher"
 description = "Shelf Launcher · 书架启动器: a complete pixel-art shelf home launcher for Gizlet OS, built with ZyperOS's GPL-3.0 design system, animated console art, UI sounds, and CC0 chiptune music."
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.88"

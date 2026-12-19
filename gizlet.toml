@@ -1,5 +1,5 @@
 id = "io.gizlet.shelf-launcher"
-version = "0.2.0"
+version = "0.2.1"
 name = "Shelf Launcher"
 kind = "app"
 category = "app"

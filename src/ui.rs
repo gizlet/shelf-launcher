@@ -1,4 +1,4 @@
-//! Complete ZyperOS-inspired UI renderer for Shelf Launcher (`v0.2.0`):
+//! Complete ZyperOS-inspired UI renderer for Shelf Launcher (`v0.2.1`):
 //! - Calibrated handheld `TypeRole` typography scale (crisp & effortless on 3.5" 640×480 R36S,
 //!   720×720 R36S Plus, 1024×768 R36MAX2, and 1280×720 wide panels)
 //! - Single-texture `ShapeAtlas` (`RL_QUADS`) + baked point-filtered QR textures (4v/QR)
@@ -45,16 +45,18 @@ pub struct RenderContext<'a> {
 pub fn render_frame(ctx: &mut RenderContext<'_>) -> FrameStats {
     let screen_w = unsafe { rl::GetScreenWidth() };
     let screen_h = unsafe { rl::GetScreenHeight() };
-    let c = Canvas::fit(screen_w, screen_h);
+    let c = Canvas::fit_with_text(screen_w, screen_h, ctx.state.config.text_size);
     let pal = ctx.state.palette();
     let lang = ctx.state.lang();
 
-    // Only scan & expand glyph atlases when text/language/state actually changed.
+    // Unified CJK line rendering (`DESIGN.md` §4) + resolution-matched 1:1 dual-tier atlas bake.
+    ctx.fonts.set_cjk_primary(lang.is_zh());
     if ctx.state.glyphs_dirty {
         prelearn_glyphs(ctx.state, ctx.host, ctx.audio, ctx.fonts);
-        ctx.fonts.flush();
         ctx.state.glyphs_dirty = false;
     }
+    ctx.fonts.sync_scale(c.scale);
+    ctx.fonts.flush();
 
     // Advance animated sprite for focused shelf only (skipped while occluded by large modal).
     if matches!(ctx.state.modal, Modal::None | Modal::AppDetails { .. })
@@ -354,6 +356,33 @@ fn draw_modal_shell(
     ModalFrame { mx, my, mw, mh }
 }
 
+/// Draws a minimalist right-edge scroll track + proportional thumb when `total > visible`
+/// (2 pills = at most 24 vertices; zero cost when the entire list fits on screen).
+#[allow(clippy::too_many_arguments)]
+fn draw_scrollbar(
+    c: &Canvas,
+    pal: &Palette,
+    shapes: &mut ShapeAtlas,
+    ux: f32,
+    uy: f32,
+    uh: f32,
+    first: usize,
+    visible: usize,
+    total: usize,
+) {
+    if total <= visible || visible == 0 || uh <= 24.0 {
+        return;
+    }
+    let w = 6.0;
+    shapes.pill(c.rect(ux, uy, w, uh), pal.track, None);
+    let frac = (visible as f32 / total as f32).clamp(0.14, 1.0);
+    let thumb_h = (uh * frac).clamp(28.0, uh);
+    let max_first = (total - visible).max(1) as f32;
+    let pos = (first as f32 / max_first).clamp(0.0, 1.0);
+    let thumb_y = uy + (uh - thumb_h) * pos;
+    shapes.pill(c.rect(ux, thumb_y, w, thumb_h), pal.accent_ink, None);
+}
+
 /// Draws a circular or pill button badge + label, returning total logical width consumed.
 #[allow(clippy::too_many_arguments)]
 fn draw_key_hint(
@@ -372,7 +401,7 @@ fn draw_key_hint(
     let glyph_size = c.font(TypeRole::Badge);
     let label_size = c.font(TypeRole::Action);
     let glyph_w_u = if is_pill {
-        (fonts.measure(glyph, glyph_size, Weight::Bold) / c.scale + 20.0).max(52.0)
+        (fonts.measure_mark(glyph, glyph_size, Weight::Bold) / c.scale + 20.0).max(52.0)
     } else {
         h
     };
@@ -384,7 +413,7 @@ fn draw_key_hint(
         pal.text_soft
     };
     shapes.pill(badge_rect, badge_fill, Some((pal.edge, c.px(1.5))));
-    fonts.draw_centered(
+    fonts.draw_mark_centered(
         glyph,
         badge_rect.x + badge_rect.width * 0.5,
         badge_rect.y + (badge_rect.height - glyph_size) * 0.48,
@@ -420,7 +449,7 @@ fn measure_key_hint_u(
     let glyph_size = c.font(TypeRole::Badge);
     let label_size = c.font(TypeRole::Action);
     let glyph_w_u = if is_pill {
-        (fonts.measure(glyph, glyph_size, Weight::Bold) / c.scale + 20.0).max(52.0)
+        (fonts.measure_mark(glyph, glyph_size, Weight::Bold) / c.scale + 20.0).max(52.0)
     } else {
         h
     };
@@ -447,8 +476,8 @@ fn draw_top_bar(
     let top_y = 18.0;
     let clock_px = c.font(TypeRole::TopClock);
 
-    // Top-left: crisp clock (`topbar-clock`)
-    fonts.draw(
+    // Top-left: crisp clock (`topbar-clock`) — always rendered in Lexend (`DESIGN.md` §4).
+    fonts.draw_mark(
         &clock,
         c.x(32.0),
         c.y(top_y),
@@ -458,7 +487,7 @@ fn draw_top_bar(
     );
 
     // Contextual pill badges next to clock
-    let mut badge_x = 32.0 + fonts.measure(&clock, clock_px, Weight::Bold) / c.scale + 18.0;
+    let mut badge_x = 32.0 + fonts.measure_mark(&clock, clock_px, Weight::Bold) / c.scale + 18.0;
     let max_badge_x = c.w * 0.62;
     if state.setup_mode && badge_x < max_badge_x {
         badge_x += draw_status_pill(
@@ -1003,7 +1032,7 @@ fn draw_home_spotlight(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     let badge_r = c.rect(left_x + 10.0, cta_y + 9.0, 34.0, 34.0);
     ctx.shapes.pill(badge_r, pal.accent, None);
     let badge_px = c.font(TypeRole::Badge);
-    ctx.fonts.draw_centered(
+    ctx.fonts.draw_mark_centered(
         a_glyph,
         badge_r.x + badge_r.width * 0.5,
         badge_r.y + (badge_r.height - badge_px) * 0.48,
@@ -1250,8 +1279,8 @@ fn draw_home_grid(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     let cols = rule.cols.max(1);
     let total_rows = count.div_ceil(cols);
 
-    let cell_w = rule.still_size + 36.0;
-    let cell_h = rule.still_size + 56.0;
+    let cell_w = rule.still_size + 28.0;
+    let cell_h = rule.still_size + 52.0;
     let focus_row = ctx.state.shelf_idx / cols;
     let target_scroll = if focus_row >= rule.rows_visible {
         ((focus_row - rule.rows_visible + 1) as f32) * (cell_h + rule.gap)
@@ -1260,8 +1289,8 @@ fn draw_home_grid(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
     };
     ctx.state.anim_home_scroll = damp(ctx.state.anim_home_scroll, target_scroll, 14.0, ctx.dt);
 
-    let area_top = 84.0;
-    let area_h = c.h - 216.0;
+    let area_top = 82.0;
+    let area_h = c.h - 210.0;
     let content_h = (total_rows.min(rule.rows_visible) as f32) * cell_h
         + (total_rows.min(rule.rows_visible).saturating_sub(1) as f32) * rule.gap;
     let start_y = area_top + ((area_h - content_h) * 0.5).max(0.0);
@@ -1279,7 +1308,9 @@ fn draw_home_grid(c: &Canvas, pal: &Palette, ctx: &mut RenderContext<'_>) {
         }
     }
 
-    let lbl_px = (rule.label_size * c.scale).round().max(16.0);
+    let lbl_px = (rule.label_size * (1.0 + (c.text_scale - 1.0) * 0.45) * c.scale)
+        .round()
+        .max(18.0);
     for i in 0..count {
         let r = i / cols;
         let col = i % cols;
@@ -1653,9 +1684,9 @@ fn draw_shelf_grid(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
     let margin_x = 44.0;
     let gap = 20.0;
     let card_w = (c.w - margin_x * 2.0 - gap * (cols as f32 - 1.0)) / cols as f32;
-    let area_top = 134.0;
-    let area_h = c.h - 284.0;
-    let card_h = (card_w * 1.02).min((area_h - gap) * 0.54);
+    let area_top = 148.0;
+    let area_h = c.h - 304.0;
+    let card_h = (card_w * 1.02).min((area_h - gap) * 0.495);
 
     let focus_row = ctx.state.item_idx / cols;
     let row_step = card_h + gap;
@@ -1748,14 +1779,29 @@ fn draw_shelf_grid(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
         }
     }
 
+    let total_rows = count.div_ceil(cols);
+    let vis_rows = ((area_h + gap) / row_step).floor().max(1.0) as usize;
+    let first_row = (ctx.state.anim_grid_scroll / row_step).round().max(0.0) as usize;
+    draw_scrollbar(
+        c,
+        pal,
+        ctx.shapes,
+        c.w - 22.0,
+        area_top,
+        area_h,
+        first_row,
+        vis_rows,
+        total_rows,
+    );
+
     let app = &shelf.apps[ctx.state.item_idx];
     let now = unix_now();
     ctx.fonts.draw_marquee(
         app.display_name(zh),
         c.x(44.0),
-        c.y(c.h - 134.0),
+        c.y(c.h - 140.0),
         c.s(c.w - 88.0),
-        c.font(TypeRole::SectionHead),
+        c.font(TypeRole::ScreenTitle),
         Weight::Bold,
         pal.text,
         ctx.state.focus_age,
@@ -1769,7 +1815,7 @@ fn draw_shelf_grid(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
     ctx.fonts.draw(
         &sub,
         c.x(44.0),
-        c.y(c.h - 92.0),
+        c.y(c.h - 90.0),
         c.font(TypeRole::Body),
         Weight::Regular,
         pal.text_dim,
@@ -1785,9 +1831,9 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
     }
 
     let list_x = 36.0;
-    let list_w = (c.w * 0.56).min(700.0);
+    let list_w = (c.w * 0.55).min(690.0);
     let top_y = 138.0;
-    let row_h = 62.0;
+    let row_h = 64.0;
     let visible_rows = ((c.h - 210.0) / row_h).floor().max(4.0) as usize;
     let scroll_first = if ctx.state.item_idx >= visible_rows {
         ctx.state.item_idx - visible_rows + 1
@@ -1885,6 +1931,18 @@ fn draw_shelf_list(c: &Canvas, pal: &Palette, shelf: &Shelf, ctx: &mut RenderCon
             );
         }
     }
+
+    draw_scrollbar(
+        c,
+        pal,
+        ctx.shapes,
+        list_x + list_w + 10.0,
+        top_y + 4.0,
+        visible_rows as f32 * row_h - 14.0,
+        scroll_first,
+        visible_rows,
+        count,
+    );
 
     let right_x = list_x + list_w + 32.0;
     let right_w = (c.w - right_x - 36.0).max(200.0);
@@ -2391,20 +2449,21 @@ fn draw_welcome_modal(
     );
 
     // Right QR code card inside content panel (baked single-quad texture = 4 vertices!)
-    let qr_box_w = 212.0;
-    let qr_box_x = f.mx + f.mw - 50.0 - qr_box_w;
-    let qr_box_y = card_y + (card_h - 244.0).max(16.0) * 0.5;
+    let qr_box_w = 198.0;
+    let qr_box_h = 236.0;
+    let qr_box_x = f.mx + f.mw - 48.0 - qr_box_w;
+    let qr_box_y = card_y + (card_h - qr_box_h).max(16.0) * 0.5;
     shapes.panel(
-        c.rect(qr_box_x, qr_box_y, qr_box_w, 244.0),
+        c.rect(qr_box_x, qr_box_y, qr_box_w, qr_box_h),
         state.config.corners,
         c.s(14.0),
         pal.surface,
         Some((pal.edge, c.px(1.5))),
     );
-    let qr_side = 176.0;
+    let qr_side = 166.0;
     let qr_rect = c.rect(
         qr_box_x + (qr_box_w - qr_side) * 0.5,
-        qr_box_y + 16.0,
+        qr_box_y + 15.0,
         qr_side,
         qr_side,
     );
@@ -2414,14 +2473,14 @@ fn draw_welcome_modal(
     fonts.draw_centered(
         "zyperos.com",
         c.x(qr_box_x + qr_box_w * 0.5),
-        c.y(qr_box_y + 204.0),
+        c.y(qr_box_y + 194.0),
         c.font(TypeRole::Action),
         Weight::Bold,
         pal.accent_ink,
     );
 
     // Left text column beside QR
-    let text_w_u = (qr_box_x - (f.mx + 54.0) - 22.0).max(360.0);
+    let text_w_u = (qr_box_x - (f.mx + 50.0) - 20.0).max(360.0);
     let wrap_w = c.s(text_w_u);
     let body_px = c.font(TypeRole::Body);
     let body_u = c.font_u(TypeRole::Body);
@@ -2514,10 +2573,15 @@ fn draw_search_modal(
         Weight::Bold,
         pal.text,
     );
-    let cnt_str = if lang.is_zh() {
-        format!("{} 个匹配", matches.len())
+    let cnt_str = if matches.is_empty() {
+        pick(lang, "0 matches", "0 个匹配").to_string()
     } else {
-        format!("{} matches", matches.len())
+        let sel_n = row.min(matches.len() - 1) + 1;
+        if lang.is_zh() {
+            format!("{sel_n} / {}  ·  {} 个匹配", matches.len(), matches.len())
+        } else {
+            format!("{sel_n} / {}  ·  {} matches", matches.len(), matches.len())
+        }
     };
     fonts.draw_right(
         &cnt_str,
@@ -2528,7 +2592,7 @@ fn draw_search_modal(
         pal.text_dim,
     );
 
-    // Sliding 13-slot A–Z letter ribbon (single track bar + active pill = minimal vertices!)
+    // Natural left-aligned sliding 12-slot A–Z letter ribbon with edge cues (`‹` / `›`).
     let rib_y = f.my + 80.0;
     let rib_h = 46.0;
     let rib_x = f.mx + 28.0;
@@ -2542,15 +2606,44 @@ fn draw_search_modal(
     );
 
     let total_f = SEARCH_FILTERS.len();
-    let vis_slots = 13usize;
+    let vis_slots = 12usize.min(total_f);
     let half = vis_slots / 2;
-    let slot_w = (rib_w - 16.0) / vis_slots as f32;
+    let win_start = filter_idx
+        .saturating_sub(half)
+        .min(total_f.saturating_sub(vis_slots));
+    let has_left = win_start > 0;
+    let has_right = win_start + vis_slots < total_f;
+    let arrow_pad = 24.0;
+    let inner_x = rib_x + arrow_pad;
+    let inner_w = rib_w - arrow_pad * 2.0;
+    let slot_w = inner_w / vis_slots as f32;
     let act_px = c.font(TypeRole::Action);
+
+    if has_left {
+        fonts.draw_centered(
+            "‹",
+            c.x(rib_x + 12.0),
+            c.y(rib_y) + (c.s(rib_h) - act_px) * 0.44,
+            act_px,
+            Weight::Bold,
+            pal.text_dim,
+        );
+    }
+    if has_right {
+        fonts.draw_centered(
+            "›",
+            c.x(rib_x + rib_w - 12.0),
+            c.y(rib_y) + (c.s(rib_h) - act_px) * 0.44,
+            act_px,
+            Weight::Bold,
+            pal.text_dim,
+        );
+    }
+
     for s in 0..vis_slots {
-        let idx =
-            ((filter_idx as i32 + s as i32 - half as i32).rem_euclid(total_f as i32)) as usize;
+        let idx = win_start + s;
         let is_cur = idx == filter_idx;
-        let sx = rib_x + 8.0 + s as f32 * slot_w;
+        let sx = inner_x + s as f32 * slot_w;
         let label = match SEARCH_FILTERS[idx] {
             "All" => pick(lang, "All", "全部"),
             "Fav" => pick(lang, "Fav", "收藏"),
@@ -2581,7 +2674,7 @@ fn draw_search_modal(
 
     // Matching app list
     let list_y = rib_y + rib_h + 16.0;
-    let row_h = 60.0;
+    let row_h = 62.0;
     let max_vis = ((f.mh - 210.0) / row_h).floor().max(4.0) as usize;
     if matches.is_empty() {
         fonts.draw_centered(
@@ -2599,6 +2692,7 @@ fn draw_search_modal(
         } else {
             0
         };
+        let sb_pad = if matches.len() > max_vis { 14.0 } else { 0.0 };
         let row_px = c.font(TypeRole::Row);
         let meta_px = c.font(TypeRole::Action);
         for slot in 0..max_vis {
@@ -2606,7 +2700,7 @@ fn draw_search_modal(
             let Some(app) = matches.get(idx) else { break };
             let selected = idx == sel_idx;
             let ry = list_y + slot as f32 * row_h;
-            let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 6.0);
+            let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 6.0);
             if selected {
                 shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
             }
@@ -2635,7 +2729,7 @@ fn draw_search_modal(
                 app.version
             );
             let right_w = fonts.measure(&right_meta, meta_px, Weight::Regular) / c.scale + 24.0;
-            let max_name_w = c.s((f.mx + f.mw - 46.0 - right_w - tx).max(120.0));
+            let max_name_w = c.s((f.mx + f.mw - 46.0 - sb_pad - right_w - tx).max(120.0));
             let text_y = rrect.y + (rrect.height - row_px) * 0.48;
             if selected {
                 fonts.draw_marquee(
@@ -2655,7 +2749,7 @@ fn draw_search_modal(
             }
             fonts.draw_right(
                 &right_meta,
-                c.x(f.mx + f.mw - 46.0),
+                c.x(f.mx + f.mw - 46.0 - sb_pad),
                 rrect.y + (rrect.height - meta_px) * 0.48,
                 meta_px,
                 Weight::Regular,
@@ -2666,6 +2760,17 @@ fn draw_search_modal(
                 },
             );
         }
+        draw_scrollbar(
+            c,
+            pal,
+            shapes,
+            f.mx + f.mw - 24.0,
+            list_y + 4.0,
+            max_vis as f32 * row_h - 14.0,
+            first,
+            max_vis,
+            matches.len(),
+        );
     }
 
     let (a_g, b_g) = if state.profile.swap_ab {
@@ -2760,7 +2865,7 @@ fn draw_shelf_manager_modal(
 
     let all = state.all_shelves_for_manager();
     let list_y = f.my + 92.0;
-    let row_h = 60.0;
+    let row_h = 62.0;
     let max_vis = ((f.mh - 166.0) / row_h).floor().max(4.0) as usize;
     let sel_idx = row.min(all.len().saturating_sub(1));
     let first = if sel_idx >= max_vis {
@@ -2768,6 +2873,17 @@ fn draw_shelf_manager_modal(
     } else {
         0
     };
+    if !all.is_empty() {
+        fonts.draw_right(
+            &format!("{} / {}", sel_idx + 1, all.len()),
+            c.x(f.mx + f.mw - 32.0),
+            c.y(f.my + 32.0),
+            c.font(TypeRole::Body),
+            Weight::Regular,
+            pal.text_dim,
+        );
+    }
+    let sb_pad = if all.len() > max_vis { 14.0 } else { 0.0 };
     let row_px = c.font(TypeRole::Row);
     let val_px = c.font(TypeRole::Body);
 
@@ -2777,7 +2893,7 @@ fn draw_shelf_manager_modal(
         let selected = idx == sel_idx;
         let hidden = state.config.is_shelf_hidden(&shelf.key);
         let ry = list_y + slot as f32 * row_h;
-        let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 6.0);
+        let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 6.0);
         if selected {
             shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
         }
@@ -2794,7 +2910,7 @@ fn draw_shelf_manager_modal(
             shelf.full_name(zh),
             shelf.apps.len()
         );
-        let fit = fonts.fit_ellipsis(&label, c.s(f.mw - 240.0), row_px, Weight::Bold);
+        let fit = fonts.fit_ellipsis(&label, c.s(f.mw - 240.0 - sb_pad), row_px, Weight::Bold);
         fonts.draw(
             &fit,
             c.x(f.mx + 46.0),
@@ -2814,7 +2930,7 @@ fn draw_shelf_manager_modal(
         };
         fonts.draw_right(
             status,
-            c.x(f.mx + f.mw - 46.0),
+            c.x(f.mx + f.mw - 46.0 - sb_pad),
             rrect.y + (rrect.height - val_px) * 0.48,
             val_px,
             Weight::Bold,
@@ -2827,6 +2943,17 @@ fn draw_shelf_manager_modal(
             },
         );
     }
+    draw_scrollbar(
+        c,
+        pal,
+        shapes,
+        f.mx + f.mw - 24.0,
+        list_y + 4.0,
+        max_vis as f32 * row_h - 14.0,
+        first,
+        max_vis,
+        all.len(),
+    );
 
     let (a_g, b_g) = if state.profile.swap_ab {
         ("B", "A")
@@ -2911,12 +3038,12 @@ fn draw_menu_modal(
         (c.h - 84.0).min(660.0),
     );
 
-    // Tab bar with L1 / R1 pill glyphs
+    // Tab bar with L1 / R1 pill glyphs (always Lexend per `DESIGN.md` §4)
     let tab_y = f.my + 22.0;
     let badge_px = c.font(TypeRole::Badge);
     let l1_r = c.rect(f.mx + 24.0, tab_y + 2.0, 50.0, 34.0);
     shapes.pill(l1_r, pal.raised, Some((pal.edge, c.px(1.5))));
-    fonts.draw_centered(
+    fonts.draw_mark_centered(
         "L1",
         l1_r.x + l1_r.width * 0.5,
         l1_r.y + (l1_r.height - badge_px) * 0.48,
@@ -2926,7 +3053,7 @@ fn draw_menu_modal(
     );
     let r1_r = c.rect(f.mx + f.mw - 74.0, tab_y + 2.0, 50.0, 34.0);
     shapes.pill(r1_r, pal.raised, Some((pal.edge, c.px(1.5))));
-    fonts.draw_centered(
+    fonts.draw_mark_centered(
         "R1",
         r1_r.x + r1_r.width * 0.5,
         r1_r.y + (r1_r.height - badge_px) * 0.48,
@@ -2970,9 +3097,10 @@ fn draw_menu_modal(
 
     let rows = state.menu_rows(tab, host, audio);
     let list_y = tab_y + 70.0;
-    let row_h = 60.0;
-    let max_vis = ((f.mh - 162.0) / row_h).floor().max(4.0) as usize;
+    let row_h = 64.0;
+    let max_vis = ((f.mh - 160.0) / row_h).floor().max(4.0) as usize;
     let first = if row >= max_vis { row - max_vis + 1 } else { 0 };
+    let sb_pad = if rows.len() > max_vis { 14.0 } else { 0.0 };
     let row_px = c.font(TypeRole::Row);
     let val_px = c.font(TypeRole::Body);
 
@@ -2981,7 +3109,7 @@ fn draw_menu_modal(
         let Some(item) = rows.get(idx) else { break };
         let selected = idx == row;
         let ry = list_y + slot as f32 * row_h;
-        let rrect = c.rect(f.mx + 24.0, ry, f.mw - 48.0, row_h - 6.0);
+        let rrect = c.rect(f.mx + 24.0, ry, f.mw - 48.0 - sb_pad, row_h - 6.0);
         if selected {
             let fill = if item.destructive {
                 pal.warning
@@ -3015,7 +3143,7 @@ fn draw_menu_modal(
         let val_w_u = fonts.measure(&val_fit, val_px, Weight::Bold) / c.scale;
         let lbl_fit = fonts.fit_ellipsis(
             &item.label,
-            c.s((f.mw - 108.0 - val_w_u).max(160.0)),
+            c.s((f.mw - 108.0 - sb_pad - val_w_u).max(160.0)),
             row_px,
             if selected {
                 Weight::Bold
@@ -3037,13 +3165,24 @@ fn draw_menu_modal(
         );
         fonts.draw_right(
             &val_fit,
-            c.x(f.mx + f.mw - 44.0),
+            c.x(f.mx + f.mw - 44.0 - sb_pad),
             rrect.y + (rrect.height - val_px) * 0.48,
             val_px,
             Weight::Bold,
             val_fg,
         );
     }
+    draw_scrollbar(
+        c,
+        pal,
+        shapes,
+        f.mx + f.mw - 20.0,
+        list_y + 4.0,
+        max_vis as f32 * row_h - 14.0,
+        first,
+        max_vis,
+        rows.len(),
+    );
 
     let mfy = f.my + f.mh - 52.0;
     let (a_g, b_g) = if state.profile.swap_ab {
@@ -3088,6 +3227,17 @@ fn draw_menu_modal(
         true,
         false,
     );
+    if !rows.is_empty() {
+        let act_px = c.font(TypeRole::Action);
+        fonts.draw_right(
+            &format!("{} / {}", row.min(rows.len() - 1) + 1, rows.len()),
+            c.x(f.mx + f.mw - 28.0),
+            c.y(mfy) + (c.s(34.0) - act_px) * 0.48,
+            act_px,
+            Weight::Regular,
+            pal.text_dim,
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3120,8 +3270,19 @@ fn draw_store_picks_modal(
         Weight::Bold,
         pal.text,
     );
+    let store_sub =
+        if matches!(state.store.state, StoreLoadState::Ready) && !state.store.picks.is_empty() {
+            format!(
+                "{} / {}  ·  {}",
+                row.min(state.store.picks.len() - 1) + 1,
+                state.store.picks.len(),
+                pick(lang, "Public Catalog", "公开商店目录")
+            )
+        } else {
+            pick(lang, "Public Catalog", "公开商店目录").to_string()
+        };
     fonts.draw_right(
-        pick(lang, "Public Catalog", "公开商店目录"),
+        &store_sub,
         c.x(f.mx + f.mw - 32.0),
         c.y(f.my + 32.0),
         c.font(TypeRole::Action),
@@ -3182,9 +3343,10 @@ fn draw_store_picks_modal(
             } else {
                 let sel = row.min(picks.len() - 1);
                 let list_y = f.my + 92.0;
-                let row_h = 60.0;
+                let row_h = 62.0;
                 let max_vis = ((f.mh - 266.0) / row_h).floor().max(3.0) as usize;
                 let first = if sel >= max_vis { sel - max_vis + 1 } else { 0 };
+                let sb_pad = if picks.len() > max_vis { 14.0 } else { 0.0 };
                 let row_px = c.font(TypeRole::Row);
                 let val_px = c.font(TypeRole::Action);
 
@@ -3193,7 +3355,7 @@ fn draw_store_picks_modal(
                     let Some(item) = picks.get(idx) else { break };
                     let selected = idx == sel;
                     let ry = list_y + slot as f32 * row_h;
-                    let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 6.0);
+                    let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 6.0);
                     if selected {
                         shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
                     }
@@ -3217,7 +3379,7 @@ fn draw_store_picks_modal(
                     let mw_u = fonts.measure(&meta, val_px, Weight::Regular) / c.scale + 24.0;
                     let name_fit = fonts.fit_ellipsis(
                         item.display_name(lang),
-                        c.s((f.mw - 130.0 - mw_u).max(160.0)),
+                        c.s((f.mw - 130.0 - sb_pad - mw_u).max(160.0)),
                         row_px,
                         if selected {
                             Weight::Bold
@@ -3239,7 +3401,7 @@ fn draw_store_picks_modal(
                     );
                     fonts.draw_right(
                         &meta,
-                        c.x(f.mx + f.mw - 46.0),
+                        c.x(f.mx + f.mw - 46.0 - sb_pad),
                         rrect.y + (rrect.height - val_px) * 0.48,
                         val_px,
                         Weight::Regular,
@@ -3250,6 +3412,17 @@ fn draw_store_picks_modal(
                         },
                     );
                 }
+                draw_scrollbar(
+                    c,
+                    pal,
+                    shapes,
+                    f.mx + f.mw - 24.0,
+                    list_y + 4.0,
+                    max_vis as f32 * row_h - 14.0,
+                    first,
+                    max_vis,
+                    picks.len(),
+                );
 
                 // Selected pick description box above footer
                 let desc_y = f.my + f.mh - 166.0;
@@ -3451,10 +3624,15 @@ fn draw_files_modal(
             fonts,
         );
     } else {
-        let row_h = 60.0;
+        let row_h = 62.0;
         let max_vis = ((f.mh - 208.0) / row_h).floor().max(4.0) as usize;
         let sel = row.min(state.ext_entries.len() - 1);
         let first = if sel >= max_vis { sel - max_vis + 1 } else { 0 };
+        let sb_pad = if state.ext_entries.len() > max_vis {
+            14.0
+        } else {
+            0.0
+        };
         let row_px = c.font(TypeRole::Row);
         let val_px = c.font(TypeRole::Action);
 
@@ -3465,7 +3643,7 @@ fn draw_files_modal(
             };
             let selected = idx == sel;
             let ry = list_y + slot as f32 * row_h;
-            let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 6.0);
+            let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 6.0);
             if selected {
                 let fill = if confirm_rm { pal.warning } else { pal.accent };
                 shapes.panel(rrect, state.config.corners, c.s(14.0), fill, None);
@@ -3501,7 +3679,7 @@ fn draw_files_modal(
             let title = format!("{prefix}{}", entry.name);
             let fit = fonts.fit_ellipsis(
                 &title,
-                c.s((f.mw - 108.0 - rw_u).max(160.0)),
+                c.s((f.mw - 108.0 - sb_pad - rw_u).max(160.0)),
                 row_px,
                 if selected {
                     Weight::Bold
@@ -3523,7 +3701,7 @@ fn draw_files_modal(
             );
             fonts.draw_right(
                 &right_txt,
-                c.x(f.mx + f.mw - 46.0),
+                c.x(f.mx + f.mw - 46.0 - sb_pad),
                 rrect.y + (rrect.height - val_px) * 0.48,
                 val_px,
                 Weight::Bold,
@@ -3536,6 +3714,17 @@ fn draw_files_modal(
                 },
             );
         }
+        draw_scrollbar(
+            c,
+            pal,
+            shapes,
+            f.mx + f.mw - 24.0,
+            list_y + 4.0,
+            max_vis as f32 * row_h - 14.0,
+            first,
+            max_vis,
+            state.ext_entries.len(),
+        );
     }
 
     let (a_g, b_g) = if state.profile.swap_ab {
@@ -3642,8 +3831,17 @@ fn draw_saves_modal(
         Weight::Bold,
         pal.text,
     );
+    let saves_sub = if state.saves_list.is_empty() {
+        "/home/backups/*.zip".to_string()
+    } else {
+        format!(
+            "{} / {}  ·  /home/backups/*.zip",
+            row.min(state.saves_list.len() - 1) + 1,
+            state.saves_list.len()
+        )
+    };
     fonts.draw_right(
-        "/home/backups/*.zip",
+        &saves_sub,
         c.x(f.mx + f.mw - 32.0),
         c.y(f.my + 32.0),
         c.font(TypeRole::Action),
@@ -3670,10 +3868,15 @@ fn draw_saves_modal(
             fonts,
         );
     } else {
-        let row_h = 60.0;
+        let row_h = 62.0;
         let max_vis = ((f.mh - 166.0) / row_h).floor().max(4.0) as usize;
         let sel = row.min(state.saves_list.len() - 1);
         let first = if sel >= max_vis { sel - max_vis + 1 } else { 0 };
+        let sb_pad = if state.saves_list.len() > max_vis {
+            14.0
+        } else {
+            0.0
+        };
         let row_px = c.font(TypeRole::Row);
         let val_px = c.font(TypeRole::Action);
 
@@ -3684,7 +3887,7 @@ fn draw_saves_modal(
             };
             let selected = idx == sel;
             let ry = list_y + slot as f32 * row_h;
-            let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 6.0);
+            let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 6.0);
             if selected {
                 let fill = if confirm_clear {
                     pal.warning
@@ -3716,7 +3919,7 @@ fn draw_saves_modal(
                 .unwrap_or(&entry.name);
             let fit = fonts.fit_ellipsis(
                 display_name,
-                c.s((f.mw - 108.0 - rw_u).max(160.0)),
+                c.s((f.mw - 108.0 - sb_pad - rw_u).max(160.0)),
                 row_px,
                 if selected {
                     Weight::Bold
@@ -3738,13 +3941,24 @@ fn draw_saves_modal(
             );
             fonts.draw_right(
                 &right_txt,
-                c.x(f.mx + f.mw - 46.0),
+                c.x(f.mx + f.mw - 46.0 - sb_pad),
                 rrect.y + (rrect.height - val_px) * 0.48,
                 val_px,
                 Weight::Bold,
                 if selected { fg } else { pal.text_dim },
             );
         }
+        draw_scrollbar(
+            c,
+            pal,
+            shapes,
+            f.mx + f.mw - 24.0,
+            list_y + 4.0,
+            max_vis as f32 * row_h - 14.0,
+            first,
+            max_vis,
+            state.saves_list.len(),
+        );
     }
 
     let (a_g, b_g) = if state.profile.swap_ab {
@@ -3835,6 +4049,18 @@ fn draw_storage_modal(
         Weight::Bold,
         pal.text,
     );
+    if let Some(info) = &state.storage_info
+        && !info.apps.is_empty()
+    {
+        fonts.draw_right(
+            &format!("{} / {}", row.min(info.apps.len() - 1) + 1, info.apps.len()),
+            c.x(f.mx + f.mw - 32.0),
+            c.y(f.my + 32.0),
+            c.font(TypeRole::Body),
+            Weight::Regular,
+            pal.text_dim,
+        );
+    }
     shapes.rect(c.rect(f.mx + 28.0, f.my + 78.0, f.mw - 56.0, 2.0), pal.edge);
 
     if let Some(err) = &state.storage_error {
@@ -3916,11 +4142,12 @@ fn draw_storage_modal(
         );
 
         let list_y = bar_y + bar_h + 14.0;
-        let row_h = 58.0;
+        let row_h = 60.0;
         let max_vis = ((f.mh - 262.0) / row_h).floor().max(3.0) as usize;
         if !info.apps.is_empty() {
             let sel = row.min(info.apps.len() - 1);
             let first = if sel >= max_vis { sel - max_vis + 1 } else { 0 };
+            let sb_pad = if info.apps.len() > max_vis { 14.0 } else { 0.0 };
             let row_px = c.font(TypeRole::Row);
             let val_px = c.font(TypeRole::Body);
             for slot in 0..max_vis {
@@ -3928,7 +4155,7 @@ fn draw_storage_modal(
                 let Some(pkg) = info.apps.get(idx) else { break };
                 let selected = idx == sel;
                 let ry = list_y + slot as f32 * row_h;
-                let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 6.0);
+                let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 6.0);
                 if selected {
                     let fill = if confirm_uninstall {
                         pal.warning
@@ -3950,7 +4177,7 @@ fn draw_storage_modal(
                 let sz = format_bytes(pkg.bytes);
                 let fit = fonts.fit_ellipsis(
                     &name,
-                    c.s(f.mw - 240.0),
+                    c.s(f.mw - 240.0 - sb_pad),
                     row_px,
                     if selected {
                         Weight::Bold
@@ -3972,13 +4199,24 @@ fn draw_storage_modal(
                 );
                 fonts.draw_right(
                     &sz,
-                    c.x(f.mx + f.mw - 46.0),
+                    c.x(f.mx + f.mw - 46.0 - sb_pad),
                     rrect.y + (rrect.height - val_px) * 0.48,
                     val_px,
                     Weight::Bold,
                     if selected { fg } else { pal.text_dim },
                 );
             }
+            draw_scrollbar(
+                c,
+                pal,
+                shapes,
+                f.mx + f.mw - 24.0,
+                list_y + 4.0,
+                max_vis as f32 * row_h - 14.0,
+                first,
+                max_vis,
+                info.apps.len(),
+            );
         }
     }
 
@@ -4091,6 +4329,11 @@ fn draw_downloads_modal(
         let max_vis = ((f.mh - 172.0) / row_h).floor().max(3.0) as usize;
         let sel = row.min(state.downloads.len() - 1);
         let first = if sel >= max_vis { sel - max_vis + 1 } else { 0 };
+        let sb_pad = if state.downloads.len() > max_vis {
+            14.0
+        } else {
+            0.0
+        };
         let row_px = c.font(TypeRole::Row);
         let act_px = c.font(TypeRole::Action);
 
@@ -4101,7 +4344,7 @@ fn draw_downloads_modal(
             };
             let selected = idx == sel;
             let ry = list_y + slot as f32 * row_h;
-            let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 8.0);
+            let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 8.0);
             if selected {
                 shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
             } else {
@@ -4115,7 +4358,7 @@ fn draw_downloads_modal(
             }
             let fg = if selected { pal.on_accent } else { pal.text };
             fonts.draw(
-                &fonts.fit_ellipsis(&job.name, c.s(f.mw - 260.0), row_px, Weight::Bold),
+                &fonts.fit_ellipsis(&job.name, c.s(f.mw - 260.0 - sb_pad), row_px, Weight::Bold),
                 c.x(f.mx + 46.0),
                 c.y(ry + 10.0),
                 row_px,
@@ -4135,14 +4378,14 @@ fn draw_downloads_modal(
             };
             fonts.draw_right(
                 &status_txt,
-                c.x(f.mx + f.mw - 46.0),
+                c.x(f.mx + f.mw - 46.0 - sb_pad),
                 c.y(ry + 14.0),
                 act_px,
                 Weight::Bold,
                 fg,
             );
             if let Some(pct) = job.percent() {
-                let tw = f.mw - 92.0;
+                let tw = f.mw - 92.0 - sb_pad;
                 shapes.pill(
                     c.rect(f.mx + 46.0, ry + 48.0, tw, 8.0),
                     if selected {
@@ -4168,6 +4411,17 @@ fn draw_downloads_modal(
                 );
             }
         }
+        draw_scrollbar(
+            c,
+            pal,
+            shapes,
+            f.mx + f.mw - 24.0,
+            list_y + 4.0,
+            max_vis as f32 * row_h - 14.0,
+            first,
+            max_vis,
+            state.downloads.len(),
+        );
     }
 
     let (a_g, b_g) = if state.profile.swap_ab {
@@ -4284,6 +4538,7 @@ fn draw_services_modal(
         let max_vis = ((f.mh - 166.0) / row_h).floor().max(4.0) as usize;
         let sel = row.min(svcs.len() - 1);
         let first = if sel >= max_vis { sel - max_vis + 1 } else { 0 };
+        let sb_pad = if svcs.len() > max_vis { 14.0 } else { 0.0 };
         let row_px = c.font(TypeRole::Row);
         let val_px = c.font(TypeRole::Body);
         for slot in 0..max_vis {
@@ -4291,7 +4546,7 @@ fn draw_services_modal(
             let Some(svc) = svcs.get(idx) else { break };
             let selected = idx == sel;
             let ry = list_y + slot as f32 * row_h;
-            let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 6.0);
+            let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 6.0);
             if selected {
                 shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
             }
@@ -4302,7 +4557,7 @@ fn draw_services_modal(
             };
             let title = format!("{}  v{}", svc.display_name(zh), svc.version);
             fonts.draw(
-                &fonts.fit_ellipsis(&title, c.s(f.mw - 250.0), row_px, Weight::Bold),
+                &fonts.fit_ellipsis(&title, c.s(f.mw - 250.0 - sb_pad), row_px, Weight::Bold),
                 c.x(f.mx + 46.0),
                 rrect.y + (rrect.height - row_px) * 0.48,
                 row_px,
@@ -4320,7 +4575,7 @@ fn draw_services_modal(
             };
             fonts.draw_right(
                 status,
-                c.x(f.mx + f.mw - 46.0),
+                c.x(f.mx + f.mw - 46.0 - sb_pad),
                 rrect.y + (rrect.height - val_px) * 0.48,
                 val_px,
                 Weight::Bold,
@@ -4333,6 +4588,17 @@ fn draw_services_modal(
                 },
             );
         }
+        draw_scrollbar(
+            c,
+            pal,
+            shapes,
+            f.mx + f.mw - 24.0,
+            list_y + 4.0,
+            max_vis as f32 * row_h - 14.0,
+            first,
+            max_vis,
+            svcs.len(),
+        );
     }
 
     let (a_g, b_g) = if state.profile.swap_ab {
@@ -4411,7 +4677,14 @@ fn draw_permissions_modal(
         Weight::Bold,
         pal.text,
     );
-    let mode_lbl = format!("{} · {}", host.mode(), state.profile.name);
+    let sel = row.min(ALL_PERMISSIONS.len() - 1);
+    let mode_lbl = format!(
+        "{} / {}  ·  {} · {}",
+        sel + 1,
+        ALL_PERMISSIONS.len(),
+        host.mode(),
+        state.profile.name
+    );
     fonts.draw_right(
         &mode_lbl,
         c.x(f.mx + f.mw - 32.0),
@@ -4423,10 +4696,14 @@ fn draw_permissions_modal(
     shapes.rect(c.rect(f.mx + 28.0, f.my + 78.0, f.mw - 56.0, 2.0), pal.edge);
 
     let list_y = f.my + 90.0;
-    let row_h = 58.0;
+    let row_h = 60.0;
     let max_vis = ((f.mh - 160.0) / row_h).floor().max(4.0) as usize;
-    let sel = row.min(ALL_PERMISSIONS.len() - 1);
     let first = if sel >= max_vis { sel - max_vis + 1 } else { 0 };
+    let sb_pad = if ALL_PERMISSIONS.len() > max_vis {
+        14.0
+    } else {
+        0.0
+    };
     let row_px = c.font(TypeRole::Row);
     let val_px = c.font(TypeRole::Action);
 
@@ -4438,7 +4715,7 @@ fn draw_permissions_modal(
         let selected = idx == sel;
         let granted = host.can(perm);
         let ry = list_y + slot as f32 * row_h;
-        let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0, row_h - 6.0);
+        let rrect = c.rect(f.mx + 28.0, ry, f.mw - 56.0 - sb_pad, row_h - 6.0);
         if selected {
             shapes.panel(rrect, state.config.corners, c.s(14.0), pal.accent, None);
         }
@@ -4449,7 +4726,7 @@ fn draw_permissions_modal(
         };
         let label = format!("{}  ({perm})", pick(lang, en_lbl, zh_lbl));
         fonts.draw(
-            &fonts.fit_ellipsis(&label, c.s(f.mw - 240.0), row_px, Weight::Regular),
+            &fonts.fit_ellipsis(&label, c.s(f.mw - 240.0 - sb_pad), row_px, Weight::Regular),
             c.x(f.mx + 44.0),
             rrect.y + (rrect.height - row_px) * 0.48,
             row_px,
@@ -4469,7 +4746,7 @@ fn draw_permissions_modal(
         };
         fonts.draw_right(
             badge,
-            c.x(f.mx + f.mw - 44.0),
+            c.x(f.mx + f.mw - 44.0 - sb_pad),
             rrect.y + (rrect.height - val_px) * 0.48,
             val_px,
             Weight::Bold,
@@ -4482,6 +4759,17 @@ fn draw_permissions_modal(
             },
         );
     }
+    draw_scrollbar(
+        c,
+        pal,
+        shapes,
+        f.mx + f.mw - 24.0,
+        list_y + 4.0,
+        max_vis as f32 * row_h - 14.0,
+        first,
+        max_vis,
+        ALL_PERMISSIONS.len(),
+    );
 
     let (a_g, b_g) = if state.profile.swap_ab {
         ("B", "A")
@@ -4581,10 +4869,10 @@ fn draw_theme_editor_modal(
         pal.text,
     );
 
-    let prev_y = f.my + 70.0;
+    let prev_y = f.my + 68.0;
     let prev_gap = 22.0;
     let prev_w = (f.mw - 64.0 - prev_gap) * 0.5;
-    let prev_h = 172.0;
+    let prev_h = 164.0;
     let light_pal = Palette::compute(
         false,
         state.config.accent,
@@ -4626,8 +4914,8 @@ fn draw_theme_editor_modal(
         shapes,
     );
 
-    let list_y = prev_y + prev_h + 14.0;
-    let row_h = 54.0;
+    let list_y = prev_y + prev_h + 12.0;
+    let row_h = 58.0;
     let row_px = c.font(TypeRole::Row);
     let val_px = c.font(TypeRole::Body);
     for (i, &kind) in ThemeRowKind::ALL.iter().enumerate() {
@@ -4731,7 +5019,7 @@ fn draw_mini_preview(
     );
 
     let mini_px = c.font(TypeRole::Mini);
-    fonts.draw(
+    fonts.draw_mark(
         "10:08",
         c.x(ux + 16.0),
         c.y(uy + 10.0),
@@ -4749,11 +5037,11 @@ fn draw_mini_preview(
     );
 
     let card_w = 68.0;
-    let card_h = 72.0;
+    let card_h = 66.0;
     let gap = 16.0;
     let total_w = card_w * 3.0 + gap * 2.0;
     let start_x = ux + (uw - total_w) * 0.5;
-    let cy = uy + 42.0;
+    let cy = uy + 37.0;
     let sample_colors = [
         Rgba::rgb(0x4e, 0x5c, 0xc4),
         Rgba::rgb(0xc8, 0x55, 0x3d),

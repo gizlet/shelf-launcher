@@ -87,6 +87,34 @@ impl From<Rgba> for raylib_sys::Color {
     }
 }
 
+/// User-adjustable text scale multiplier (`Menu → Display → Font Size`) so users on
+/// 2.8"–4.5" screens or with different viewing distances can tune legibility live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TextSize {
+    #[default]
+    Standard,
+    Large,
+    ExtraLarge,
+}
+
+impl TextSize {
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Large, Self::ExtraLarge];
+
+    pub const fn factor(self) -> f32 {
+        match self {
+            Self::Standard => 1.00,
+            Self::Large => 1.10,
+            Self::ExtraLarge => 1.20,
+        }
+    }
+
+    pub fn step(self, delta: i32) -> Self {
+        let idx = Self::ALL.iter().position(|&v| v == self).unwrap_or(0) as i32;
+        Self::ALL[(idx + delta).rem_euclid(Self::ALL.len() as i32) as usize]
+    }
+}
+
 /// Logical canvas geometry adapted to any screen aspect ratio (640x480, 720x720, 1024x768, 1280x720).
 #[derive(Clone, Copy, Debug)]
 pub struct Canvas {
@@ -97,6 +125,7 @@ pub struct Canvas {
     pub scale: f32,
     pub offset_x: f32,
     pub offset_y: f32,
+    pub text_scale: f32,
 }
 
 /// Semantic typography roles calibrated from ZyperOS `DESIGN.md` §4 so every element stays
@@ -129,20 +158,22 @@ pub enum TypeRole {
 }
 
 impl TypeRole {
-    /// Logical canvas size on 1024×768 and small-screen boost factor for `scale < 0.78`.
-    const fn spec(self) -> (f32, f32) {
+    /// `(base_logical_u, compact_screen_boost, user_scale_sensitivity)` on the 1024×768 canvas.
+    /// Tuned toward ZyperOS `DESIGN.md` §4 so rows, lists, and prose read comfortably at arm's
+    /// length on 3.5" 640×480 handhelds without overflowing chrome bars even at ExtraLarge.
+    const fn spec(self) -> (f32, f32, f32) {
         match self {
-            Self::HeroTitle => (76.0, 1.00),
-            Self::HeroTitleLong => (60.0, 1.00),
-            Self::ScreenTitle => (44.0, 1.03),
-            Self::SectionHead => (34.0, 1.05),
-            Self::Row => (31.0, 1.06),
-            Self::Body => (27.0, 1.08),
-            Self::TopClock => (34.0, 1.05),
-            Self::TopStatus => (26.0, 1.08),
-            Self::Action => (25.0, 1.08),
-            Self::Badge => (22.0, 1.10),
-            Self::Mini => (19.0, 1.12),
+            Self::HeroTitle => (76.0, 1.00, 0.35),
+            Self::HeroTitleLong => (60.0, 1.00, 0.35),
+            Self::ScreenTitle => (44.0, 1.03, 0.45),
+            Self::SectionHead => (36.0, 1.05, 0.70),
+            Self::Row => (35.0, 1.06, 0.80),
+            Self::Body => (29.0, 1.08, 0.85),
+            Self::TopClock => (34.0, 1.05, 0.30),
+            Self::TopStatus => (27.0, 1.08, 0.40),
+            Self::Action => (26.0, 1.08, 0.45),
+            Self::Badge => (23.0, 1.08, 0.30),
+            Self::Mini => (20.0, 1.12, 0.40),
         }
     }
 }
@@ -151,6 +182,10 @@ impl Canvas {
     /// Computes ZyperOS-style logical canvas units (at least 1024x768) that fill the physical screen
     /// cleanly with no black bars.
     pub fn fit(screen_w: i32, screen_h: i32) -> Self {
+        Self::fit_with_text(screen_w, screen_h, TextSize::Standard)
+    }
+
+    pub fn fit_with_text(screen_w: i32, screen_h: i32, text_size: TextSize) -> Self {
         let sw = screen_w.max(320) as f32;
         let sh = screen_h.max(240) as f32;
         let aspect = sw / sh;
@@ -174,6 +209,7 @@ impl Canvas {
             scale,
             offset_x,
             offset_y,
+            text_scale: text_size.factor(),
         }
     }
 
@@ -190,16 +226,18 @@ impl Canvas {
     }
 
     /// Logical font size in canvas units for `role`, gently lifted on compact handhelds
-    /// (`640×480` / `720×720`) so physical text remains crisp and effortless to read while
-    /// keeping layout measurements (`measure(...) / c.scale`) 100% self-consistent.
+    /// (`640×480` / `720×720`) and honoring user `TextSize` preference while keeping layout
+    /// measurements (`measure(...) / c.scale`) 100% self-consistent.
     pub fn font_u(&self, role: TypeRole) -> f32 {
-        let (base, compact_boost) = role.spec();
-        if self.scale < 0.78 {
+        let (base, compact_boost, user_sens) = role.spec();
+        let compact = if self.scale < 0.78 {
             let t = ((0.78 - self.scale) / 0.16).clamp(0.0, 1.0);
-            base * (1.0 + (compact_boost - 1.0) * t)
+            1.0 + (compact_boost - 1.0) * t
         } else {
-            base
-        }
+            1.0
+        };
+        let user = 1.0 + (self.text_scale - 1.0) * user_sens;
+        base * compact * user
     }
 
     /// Physical pixel font size for `role`.
@@ -678,18 +716,18 @@ impl HomeGridRule {
                 }
             }
             9..=10 => Self {
-                still_size: 128.0,
+                still_size: 136.0,
                 cols: 5 + extra_cols,
                 rows_visible: 2,
-                label_size: 28.0,
+                label_size: 31.0,
                 gap: 18.0,
             },
             _ => Self {
-                still_size: 104.0,
+                still_size: 122.0,
                 cols: 6 + extra_cols,
                 rows_visible: 3,
-                label_size: 26.0,
-                gap: 16.0,
+                label_size: 30.0,
+                gap: 14.0,
             },
         }
     }
@@ -720,14 +758,17 @@ mod tests {
         let r36s = Canvas::fit(640, 480);
         assert!(r36s.font(TypeRole::Badge) >= 15.0);
         assert!(r36s.font(TypeRole::Action) >= 17.0);
-        assert!(r36s.font(TypeRole::Body) >= 18.0);
-        assert!(r36s.font(TypeRole::Row) >= 20.0);
+        assert!(r36s.font(TypeRole::Body) >= 19.0);
+        assert!(r36s.font(TypeRole::Row) >= 23.0);
         assert!(r36s.font(TypeRole::TopClock) >= 22.0);
         assert!(r36s.font(TypeRole::ScreenTitle) >= 27.0);
 
+        let r36s_xl = Canvas::fit_with_text(640, 480, TextSize::ExtraLarge);
+        assert!(r36s_xl.font(TypeRole::Row) > r36s.font(TypeRole::Row));
+
         let max2 = Canvas::fit(1024, 768);
-        assert_eq!(max2.font(TypeRole::Row), 31.0);
-        assert_eq!(max2.font(TypeRole::Body), 27.0);
+        assert_eq!(max2.font(TypeRole::Row), 35.0);
+        assert_eq!(max2.font(TypeRole::Body), 29.0);
     }
 
     #[test]
@@ -788,7 +829,7 @@ mod tests {
         assert_eq!(HomeGridRule::for_count(2, 1024.0).still_size, 256.0);
         assert_eq!(HomeGridRule::for_count(5, 1024.0).cols, 3);
         assert_eq!(HomeGridRule::for_count(7, 1024.0).cols, 4);
-        assert_eq!(HomeGridRule::for_count(9, 1024.0).still_size, 128.0);
-        assert_eq!(HomeGridRule::for_count(15, 1024.0).still_size, 104.0);
+        assert_eq!(HomeGridRule::for_count(9, 1024.0).still_size, 136.0);
+        assert_eq!(HomeGridRule::for_count(15, 1024.0).still_size, 122.0);
     }
 }
