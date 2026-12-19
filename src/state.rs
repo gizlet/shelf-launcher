@@ -20,7 +20,7 @@ use crate::host::{
 use crate::i18n::{
     self, Lang, accent_name, appearance_name, corners_name, dark_tone_name, highlight_name,
     home_layout_name, lang_choice_name, light_tone_name, on_off, pick, shelf_view_name,
-    sort_mode_name, sound_voice_name,
+    sort_mode_name, sound_voice_name, text_size_name,
 };
 use crate::shelves::{Shelf, build_all_shelves, build_shelves, locate_return_focus};
 use crate::store::StoreCatalog;
@@ -160,6 +160,7 @@ pub enum MenuAction {
     Appearance,
     AutoDarkStart,
     AutoDarkEnd,
+    TextSize,
     Brightness,
     Language,
     // Sound
@@ -2452,6 +2453,13 @@ impl AppState {
                     });
                 }
                 rows.push(MenuRow {
+                    label: pick(lang, "Font Size", "字体大小").into(),
+                    value: text_size_name(lang, self.config.text_size).into(),
+                    action: MenuAction::TextSize,
+                    enabled: true,
+                    destructive: false,
+                });
+                rows.push(MenuRow {
                     label: pick(lang, "Screen Brightness", "屏幕亮度").into(),
                     value: format!("{}%", self.status.brightness),
                     action: MenuAction::Brightness,
@@ -2849,6 +2857,11 @@ impl AppState {
             MenuAction::AutoDarkEnd => {
                 self.config.auto_dark_end =
                     (self.config.auto_dark_end as i32 + delta).rem_euclid(48) as u8;
+                self.save_config();
+                audio.play(Cue::Move, held_rep);
+            }
+            MenuAction::TextSize => {
+                self.config.text_size = self.config.text_size.step(delta);
                 self.save_config();
                 audio.play(Cue::Move, held_rep);
             }

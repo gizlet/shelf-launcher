@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "shelf-launcher"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gizlet-device-input",
  "libc",

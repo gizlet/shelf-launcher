@@ -27,7 +27,7 @@ Its design system, animated 256×256 console art, synthesized UI sounds, and CC0
 - **Three Home Layouts (`START` cycles live):**
   - **Spotlight**: Hero title & game count on the left, animated pixel-art console on the right, and a smooth 5-icon dock along the bottom.
   - **Gallery**: Large centered animated console art flanked by neighboring shelves.
-  - **Adaptive Grid**: Automatically sizes tiles (`256 → 176 → 128 → 104` logical units) to fit the exact number of shelves installed.
+  - **Adaptive Grid**: Automatically sizes tiles (`256 → 176 → 136 → 122` logical units) to fit the exact number of shelves installed, with 64×64 pixel-art handheld & app-deck sprites matching the console set.
 - **Three Shelf Views (`START` inside any shelf, saved per shelf):**
   - **Covers**: Horizontal cover carousel with real app icons, ZyperOS-style deterministic procedural fallback art, focus sheen sweep, favorite heart, and update/running badges.
   - **Grid**: 4-column responsive cover wall with smooth scrolling.
@@ -43,7 +43,7 @@ Its design system, animated 256×256 console art, synthesized UI sounds, and CC0
   - **Wood / Glass / Bubble / Off** synthesized UI sounds and **6 CC0 8-bit menu tracks** that automatically yield on `/run/gizlet/app.sock` (`other-audio on/off`).
 - **Built-in Upstream Welcome + Scannable QR & Licenses Viewer:**
   - Introduces Shelf Launcher and credits **ZyperOS** (`https://zyperos.com`, `https://github.com/tarikbc/ZyperOS`) with a baked point-filtered QR code (4 vertices) on first launch and anytime under **Menu → About**.
-- **Handheld-Tuned Typography & Bilingual Fonts:** Full **English** and **Simplified Chinese (`zh-CN`)** support pairing Lexend (`menu.ttf` / `title.ttf`) with Gizlet OS's `GIZLET_FONT_DIR` (`GizletSans-Regular.ttf` / `GizletSans-Bold.ttf`) and bundled Noto Sans SC (SIL OFL 1.1) fallback, driven by a calibrated `TypeRole` scale for crisp legibility at 640×480 through 1280×720.
+- **Handheld-Tuned Typography & Bilingual Fonts:** Full **English** and **Simplified Chinese (`zh-CN`)** support pairing Lexend marks with Gizlet OS's `GIZLET_FONT_DIR` (`GizletSans`) and bundled Noto Sans SC (SIL OFL 1.1), featuring resolution-matched dual-tier 1:1 atlas baking, unified CJK mixed-line rendering with kinsoku punctuation wrapping, minimalist scrollbars on long lists, and a live **Font Size** (`Standard` / `Large` / `Extra Large`) setting in `Menu → Display`.
 - **Screen Adaptation & RK3326 60 FPS Tuning:**
   - Opens at the handheld's native KMS/DRM resolution (`InitWindow(0, 0)`) and adapts smoothly across 640×480 (R36S), 720×720 (R36S Plus), 1024×768 (R36MAX2), and widescreen desktop windows.
   - Uses a single-texture 256×128 RGBA8 `ShapeAtlas` (`RL_QUADS`), zero per-card scissor flushes, opaque modal occlusion culling, and zero-allocation text draw/measure paths to keep every screen well under Mali-G31's 3,500-vertex 60 FPS redline (`SHELF_PROFILE=1` prints live telemetry).

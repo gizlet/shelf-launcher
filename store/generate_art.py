@@ -304,7 +304,7 @@ def generate_icon() -> None:
 
     # Huge, unmistakable pixel handheld centered cleanly away from outer corners
     sw, sh, native = read_png_rgba(ICONS / "NATIVE-still.png")
-    cv.blit_nearest(sw, sh, native, 104, 52, 304, 304)
+    cv.blit_nearest(sw, sh, native, 80, 26, 352, 352)
 
     # Bold signature Lime focus bar on the dark shelf ledge (super clear at 64x64!)
     cv.fill_rounded(132, 424, 248, 34, 17, (190, 242, 60, 255))
@@ -393,7 +393,7 @@ def generate_cover() -> None:
     cv.fill_rounded(1365, 550, 220, 14, 7, (190, 242, 60, 255))
 
     hero_specs = [
-        ("NATIVE", 1295, 160, 360, 255),
+        ("NATIVE", 1271, 136, 408, 255),
         ("GBA", 1100, 626, 260, 245),
         ("SNES", 1365, 656, 240, 245),
         ("PSP", 1605, 616, 250, 245),
