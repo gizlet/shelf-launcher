@@ -1,0 +1,83 @@
+id = "io.gizlet.shelf-launcher"
+version = "0.1.0"
+name = "Shelf Launcher"
+kind = "app"
+category = "app"
+subcategories = ["launcher"]
+permissions = ["apps.read", "apps.launch", "status.read", "system.open", "device.control"]
+description = "Pixel-art shelf home launcher for Gizlet OS with Spotlight, Gallery, and adaptive Grid layouts, Covers/Grid/List game shelves, Light and Dark themes with ten accents, synthesized UI sounds, and CC0 8-bit menu music. Built with ZyperOS's GPL-3.0 design system and animated console art."
+color = "#476B00"
+license = "GPL-3.0-only"
+runtime = 1
+icon = "store/icon.png"
+cover = "store/cover.png"
+screenshots = [
+  "store/screenshots/01-spotlight-light.png",
+  "store/screenshots/02-spotlight-dark.png",
+  "store/screenshots/03-home-grid.png",
+  "store/screenshots/04-shelf-covers.png",
+  "store/screenshots/05-shelf-list.png",
+  "store/screenshots/06-theme-preview.png",
+  "store/screenshots/07-about-zyperos.png",
+]
+
+[names]
+zh-CN = "书架启动器"
+
+[descriptions]
+zh-CN = "专为质子 OS 打造的像素风书架主屏启动器：支持聚光灯、画廊与自适应网格三种首页布局，封面/网格/列表书架视图、浅深双色与十种主题色、三套合成界面音效与 CC0 8-bit 菜单音乐。基于 ZyperOS 的 GPL-3.0 设计体系与动画主机素材构建。"
+
+[about]
+en = "store/about.en.md"
+zh-CN = "store/about.zh-CN.md"
+
+[[controls]]
+button = "dpad"
+action = "Browse shelves, games, and menu rows"
+actions = { zh-CN = "浏览书架、游戏与菜单项" }
+
+[[controls]]
+button = "a"
+action = "Open shelf, launch or resume app, or confirm"
+actions = { zh-CN = "进入书架、启动/恢复应用或确认" }
+
+[[controls]]
+button = "b"
+action = "Go back to shelves or close menu"
+actions = { zh-CN = "返回书架或关闭菜单" }
+
+[[controls]]
+button = "x"
+action = "Open app quick details and favorite toggle"
+actions = { zh-CN = "打开应用快捷详情与收藏开关" }
+
+[[controls]]
+button = "y"
+action = "Toggle favorite on a shelf, or open system app details"
+actions = { zh-CN = "快捷收藏，或在详情里打开系统应用页" }
+
+[[controls]]
+button = "start"
+action = "Switch Home layout or Shelf view"
+actions = { zh-CN = "切换首页布局或书架视图" }
+
+[[controls]]
+button = "select"
+action = "Open Settings, Theme, Sound, System & About menu"
+actions = { zh-CN = "打开设置、主题、音效、系统与关于菜单" }
+
+[[controls]]
+button = "l"
+action = "Previous menu tab or jump left on a shelf"
+actions = { zh-CN = "上一个菜单标签页或在书架快速左翻" }
+
+[[controls]]
+button = "r"
+action = "Next menu tab or jump right on a shelf"
+actions = { zh-CN = "下一个菜单标签页或在书架快速右翻" }
+
+# Gizlet OS only: custom home launchers communicate with Gizlet OS over GIZLET_HOST_SOCK.
+[[packages]]
+target = "aarch64-unknown-linux-gnu"
+tier = "lite"
+entry = "bin/shelf-launcher"

@@ -1,0 +1,156 @@
+ZyperOS
+Copyright (C) 2026 Tarik Caramanico
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License, version 3, as published by the
+Free Software Foundation. The full license text is in LICENSE.
+
+The upstream project lives at https://github.com/tarikbc/ZyperOS.
+
+
+ADDITIONAL TERMS UNDER SECTION 7 OF THE GNU GPL VERSION 3
+=========================================================
+
+Section 7 of the GNU General Public License version 3 permits a copyright
+holder to supplement the License with a short list of additional terms. Two of
+them apply to this program and to every work based on it. They are additional
+terms of the kind section 7 permits, not "further restrictions" within the
+meaning of section 10, so they travel with the code and may not be stripped
+from it.
+
+Neither term takes away anything the GPL grants you in the source code. You
+remain free to use, study, modify, redistribute, and sell this code. You just
+do it under your own name.
+
+
+1. Trademarks -- section 7(e)
+-----------------------------
+
+As permitted by section 7(e), "Declining to grant rights under trademark law
+for use of some trade names, trademarks, or service marks":
+
+  No permission is granted, express or implied, to use the trade names,
+  trademarks, service marks, product names, or logos of the copyright holder.
+  This includes, without limitation:
+
+    - the name "ZyperOS", used as the name of a firmware or operating system
+      for handheld game consoles, or of anything substantially similar;
+    - the name "ZyperOS Installer";
+    - Zyper, the miniature schnauzer mascot, and his artwork, including the
+      files res/zyper.png, res/readme/zyper.png, res/readme/zyper-photo.jpg,
+      res/loading/zyper-*.png and res/loading/light/zyper-*.png, the
+      first-start screens under res/boot/first-start/ (both themes, every
+      language) and the boot images made from them in
+      plastron/buildroot/package/splash/, res/web/zyper*.svg,
+      res/boot/zyperos-fly.mp4, installer/ui/zyper*.svg, and Zyper as the
+      launcher draws him;
+    - the ZyperOS logo, wordmark, and lockup, including res/readme/lockup.png,
+      res/readme/lockup-light.png, res/readme/wordmark.png, res/readme/icon.svg,
+      res/web/icon.svg, res/web/mark.svg, res/web/mark-light.svg, the
+      installer icons under installer/src-tauri/icons/ and
+      installer/ui/mark*.svg, the Android app's icons and lockups under
+      android/app/src/main/res/ (mipmap-*/ic_launcher*.png,
+      drawable-nodpi/ic_launcher_foreground.png and
+      ic_launcher_monochrome.png, drawable-nodpi/zyper_lockup.png and
+      drawable-night-nodpi/zyper_lockup.png), and
+      the site's favicon, app icons, and social preview image under site/;
+    - the project website at https://zyperos.com.
+
+  This term does not restrict nominative use. Naming this program to describe
+  where your work came from, referring to it truthfully, writing about it, and
+  reproducing the contents of this NOTICE file are all expressly permitted.
+  TRADEMARK.md explains where the line falls in practice.
+
+
+2. Attribution -- section 7(b)
+------------------------------
+
+As permitted by section 7(b), "Requiring preservation of specified reasonable
+legal notices or author attributions in that material or in the Appropriate
+Legal Notices displayed by works containing it":
+
+  If you convey this program or a work based on it, you must preserve the
+  copyright notice above, this NOTICE file, and the attribution shown in the
+  program's own Appropriate Legal Notices, which for this program is the
+  About screen (src/about.c), with its pages and the Licenses/ folder it
+  points to.
+
+  Section 5(a) of the License already requires you to state that you changed
+  the program and to date the change. Please make that statement in this file,
+  below the original notice, so a reader finds the whole provenance in one
+  place.
+
+
+PLACEMENT OF THESE TERMS
+========================
+
+Section 7 requires a statement of the additional terms in the relevant source
+files, or a notice saying where to find them. This file is that statement, and
+it covers the whole program: every file in this repository that is under the
+GNU GPL, android/ included, except the code that comes from EtchDroid (below),
+and every work based on any of them. The License section of README.md
+points here, and the project website links to the license.
+
+
+OTHER LICENSES IN THIS REPOSITORY
+=================================
+
+Some parts of this repository are under other licenses:
+
+- Eric Reinsmidt's code from TortOS and TortOS Installer, as published in their
+  MIT-licensed versions, stays under the MIT License, with his notice in
+  LICENSES/MIT-TortOS.txt and LICENSES/MIT-TortOS-Installer.txt.
+- diatom/ (Diatom, the emulator frontend) is under the Mozilla Public License
+  2.0, in diatom/LICENSE.
+- plastron/ (plastron, the Linux system ZyperOS runs on, built with Buildroot)
+  is under the GNU General Public License, version 3, in plastron/LICENSE.
+- android/ (ZyperOS Installer for Android) is built on EtchDroid
+  (https://github.com/EtchDroid/EtchDroid). The files that come from it and
+  their changed versions, by Davide Depau and the EtchDroid contributors (the
+  code under android/app/src/main/java/eu/depau/etchdroid/, and the resources
+  that came with it: its strings.xml in each language, its drawables and its
+  animation), stay under EtchDroid's own GNU General Public License, version
+  3, in android/LICENSE, without the additional terms above. Its file
+  massstorage/EtchDroidUsbMassStorageDevice.kt is libaums's, under the Apache
+  License 2.0, with its notice in the file. android/THIRD-PARTY.md lists the
+  rest of what the app is built from.
+- mk/patches/ holds changes to other projects. Each patch is under the license
+  of the project it changes.
+- src/third_party/ (minimp3, stb_vorbis) and the scripts in res/portmaster/
+  keep their own licenses, given in those files. The pictures in
+  res/portmaster/ and the system art (res/system-art/original,
+  res/system-icons) are ZyperOS's own.
+- Art, music, fonts and every program a card carries keep their own licenses.
+  THIRD-PARTY-LICENSES.md lists them.
+
+Versions of ZyperOS published before 2026-11-06 were under the GNU General
+Public License, version 3 or later, and stay under it for whoever received
+them. For a short time after that the code was under the PolyForm Shield
+License 1.0.0. From this change on it is under GPL-3.0-only with the terms
+above.
+
+=========================================================
+MODIFICATIONS BY SHELF LAUNCHER (GPL-3.0 SECTION 5(a))
+=========================================================
+
+Shelf Launcher (https://github.com/gizlet/shelf-launcher)
+Copyright (C) 2026 Gizlet Contributors
+Modified / Derived Date: 2026-12-20
+
+Shelf Launcher is an independent custom home screen launcher for Gizlet OS
+written in Rust and raylib. It reuses ZyperOS's GPL-3.0-only design system
+(DESIGN.md), selected original system art (res/system-icons/), synthesized
+UI sound effects (res/sounds/{wood,glass,bubble}/), SIL OFL 1.1 fonts
+(Lexend and Noto Sans SC), and six CC0 1.0 chiptune menu music tracks from
+tarikbc/ZyperOS commit 9bcbbee037602b0324816dec2b98595084728886.
+
+In strict compliance with ZyperOS's Section 7(e) trademark terms and
+TRADEMARK.md:
+- This project ships under its own independent name (Shelf Launcher /
+  io.gizlet.shelf-launcher) and is not affiliated with or endorsed by
+  ZyperOS or Tarik Caramanico.
+- No ZyperOS logos, wordmarks, lockups, Zyper miniature schnauzer mascot
+  artwork, mascot sounds, or ZyperOS update infrastructure are included.
+- Original attribution, LICENSE, NOTICE, and links to https://zyperos.com
+  and https://github.com/tarikbc/ZyperOS are preserved here and in the
+  launcher's built-in Welcome and About screens.
